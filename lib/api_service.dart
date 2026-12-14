@@ -1,31 +1,57 @@
 import 'dart:convert';
 import 'package:http/http.dart' as http;
 import '../models/property_model.dart';
+import '../config/api_config.dart';
 
 class ApiService {
-  // Nota: 10.0.2.2 se usa para pruebas en simulador Android que apuntan a tu PC.
-  // En iPhone o Codemagic apuntaremos a la URL de producción.
-  static const String baseUrl = 'http://10.0.2.2:3000/api/properties';
+  static const String baseUrl = ApiConfig.baseUrl;
 
-  static Future<List<Property>> getProperties({String? district, String? type}) async {
-    String url = baseUrl;
-    List<String> queryParams = [];
-
-    if (district != null && district.isNotEmpty) queryParams.add('district=$district');
-    if (type != null && type.isNotEmpty) queryParams.add('listing_type=$type');
-    if (queryParams.isNotEmpty) url += '?${queryParams.join('&')}';
-
+  // 1. Obtener Inmuebles
+  static Future<List<Property>> getProperties({String? district}) async {
     try {
-      final response = await http.get(Uri.parse(url));
-      if (response.statusCode == 200) {
-        final data = json.decode(response.body);
-        final List list = data['data'];
-        return list.map((item) => Property.fromJson(item)).toList();
-      } else {
-        throw Exception('Error en respuesta del servidor');
+      var urlStr = '$baseUrl?action=get_properties';
+      if (district != null && district.isNotEmpty) {
+        urlStr += '&district=${Uri.encodeComponent(district)}';
       }
+      final response = await http.get(Uri.parse(urlStr), headers: ApiConfig.headers);
+
+      if (response.statusCode == 200) {
+        final dynamic data = json.decode(response.body);
+        List list = [];
+        if (data is Map && data.containsKey('data')) {
+          list = data['data'];
+        } else if (data is Map && data.containsKey('properties')) {
+          list = data['properties'];
+        } else if (data is List) {
+          list = data;
+        }
+        return list.map((item) => Property.fromJson(item)).toList();
+      }
+      return [];
     } catch (e) {
-      print('Error conectando a la API: $e');
+      print('Error al cargar propiedades: $e');
+      return [];
+    }
+  }
+
+  // 2. Obtener Requerimientos del Módulo BUSCO 50/50
+  static Future<List<dynamic>> getRequirements() async {
+    try {
+      final response = await http.get(
+        Uri.parse('$baseUrl?action=get_requirements'),
+        headers: ApiConfig.headers,
+      );
+      if (response.statusCode == 200) {
+        final dynamic data = json.decode(response.body);
+        if (data is Map && data.containsKey('requirements')) {
+          return data['requirements'];
+        } else if (data is List) {
+          return data;
+        }
+      }
+      return [];
+    } catch (e) {
+      print('Error al cargar requerimientos: $e');
       return [];
     }
   }

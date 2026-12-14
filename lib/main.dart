@@ -1,255 +1,946 @@
-import 'package:flutter/material.dart';
-
 import 'dart:convert';
+import 'dart:typed_data';
+import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
+import 'screens/account_screen.dart';
 
 void main() {
   runApp(const OperiaApp());
 }
+
+const Color kOperiaBlue = Color(0xFF0B2D4A);
+const Color kOperiaDark = Color(0xFF071D30);
+const Color kOperiaTeal = Color(0xFF0F9D8E);
+const Color kOperiaTealLight = Color(0xFFE6F6F4);
+const Color kOperiaBg = Color(0xFFF1F5F9);
+const Color kOperiaGray = Color(0xFF6B7280);
 
 class OperiaApp extends StatelessWidget {
   const OperiaApp({super.key});
 
   @override
   Widget build(BuildContext context) {
-    // PALETA OFICIAL OPERIA
-    const operiaBlue = Color(0xFF0B2D4A);
-    const operiaTeal = Color(0xFF0F9D8E);
-    const operiaDark = Color(0xFF071D30);
-    const operiaLight = Color(0xFFE8EDF1);
-
     return MaterialApp(
-      title: 'Operia',
+      title: 'OPERIA',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
-        scaffoldBackgroundColor: const Color(0xFFF8FAFC),
-        primaryColor: operiaBlue,
+        useMaterial3: true,
+        scaffoldBackgroundColor: kOperiaBg,
         colorScheme: ColorScheme.fromSeed(
-          seedColor: operiaBlue,
-          primary: operiaBlue,
-          secondary: operiaTeal,
+          seedColor: kOperiaBlue,
+          primary: kOperiaBlue,
+          secondary: kOperiaTeal,
         ),
-        
         appBarTheme: const AppBarTheme(
           backgroundColor: Colors.white,
-          foregroundColor: operiaBlue,
-          elevation: 0.5,
+          foregroundColor: kOperiaBlue,
+          elevation: 0,
+          centerTitle: true,
         ),
       ),
-      home: const MainNavigationScreen(),
+      home: const MainShell(),
     );
   }
 }
 
-// PANTALLA PRINCIPAL CON NAVEGACIÓN INFERIOR (BOTTOM BAR)
-class MainNavigationScreen extends StatefulWidget {
-  const MainNavigationScreen({super.key});
+// ============================================================================
+// UTILIDADES GLOBALES: SESIÓN, IMÁGENES (BASE64 / URL / RELATIVAS) Y WHATSAPP
+// ============================================================================
 
-  @override
-  State<MainNavigationScreen> createState() => _MainNavigationScreenState();
+Future<Map<String, dynamic>?> getSavedUserSession() async {
+  final prefs = await SharedPreferences.getInstance();
+  final raw = prefs.getString('user_data') ?? prefs.getString('user');
+  if (raw != null && raw.isNotEmpty) {
+    try {
+      final decoded = json.decode(raw);
+      if (decoded is Map<String, dynamic>) return decoded;
+    } catch (_) {}
+  }
+  if (prefs.getBool('is_logged_in') == true) {
+    return {'logged': true};
+  }
+  return null;
 }
 
-class _MainNavigationScreenState extends State<MainNavigationScreen> {
+String extractBestPhoto(Map<String, dynamic> item) {
+  final candidates = [
+    item['cover_image'],
+    item['image'],
+    item['photo'],
+    item['thumbnail'],
+  ];
+
+  for (final c in candidates) {
+    if (c != null && c.toString().trim().isNotEmpty && c.toString() != 'null') {
+      return c.toString().trim();
+    }
+  }
+
+  // Intentar extraer la primera imagen del campo 'images' (JSON o lista)
+  final imgs = item['images'];
+  if (imgs is List && imgs.isNotEmpty) {
+    return imgs.first.toString().trim();
+  }
+  if (imgs is String && imgs.trim().startsWith('[')) {
+    try {
+      final list = json.decode(imgs);
+      if (list is List && list.isNotEmpty) {
+        return list.first.toString().trim();
+      }
+    } catch (_) {}
+  }
+  return '';
+}
+
+Widget buildSmartPropertyImage(String rawPhoto, {double height = 190}) {
+  final photo = rawPhoto.trim();
+
+  Widget fallback() => Container(
+        height: height,
+        width: double.infinity,
+        color: const Color(0xFFE8EDF1),
+        child: const Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(Icons.warehouse_outlined, size: 42, color: kOperiaGray),
+            SizedBox(height: 6),
+            Text(
+              'OPERIA Industrial & Comercial',
+              style: TextStyle(color: kOperiaGray, fontWeight: FontWeight.w600, fontSize: 12),
+            ),
+          ],
+        ),
+      );
+
+  if (photo.isEmpty) return fallback();
+
+  // Caso 1: Imagen guardada en MySQL como Base64 (data:image/jpeg;base64,...)
+  if (photo.startsWith('data:image')) {
+    try {
+      final parts = photo.split(',');
+      if (parts.length > 1) {
+        final cleanBase64 = parts.last.replaceAll(RegExp(r'\s+'), '');
+        final Uint8List bytes = base64Decode(cleanBase64);
+        return Image.memory(
+          bytes,
+          height: height,
+          width: double.infinity,
+          fit: BoxFit.cover,
+          errorBuilder: (_, __, ___) => fallback(),
+        );
+      }
+    } catch (_) {
+      return fallback();
+    }
+  }
+
+  // Caso 2: URL completa o ruta relativa del servidor operia.pe
+  String finalUrl = photo;
+  if (!photo.startsWith('http')) {
+    final cleaned = photo.startsWith('/') ? photo.substring(1) : photo;
+    finalUrl = 'https://operia.pe/$cleaned';
+  }
+
+  return Image.network(
+    finalUrl,
+    height: height,
+    width: double.infinity,
+    fit: BoxFit.cover,
+    loadingBuilder: (context, child, progress) {
+      if (progress == null) return child;
+      return Container(
+        height: height,
+        width: double.infinity,
+        color: const Color(0xFFE8EDF1),
+        child: const Center(child: CircularProgressIndicator(color: kOperiaTeal, strokeWidth: 2)),
+      );
+    },
+    errorBuilder: (_, __, ___) => fallback(),
+  );
+}
+
+Future<void> openWhatsApp(BuildContext context, String rawPhone, String message) async {
+  String digits = rawPhone.replaceAll(RegExp(r'[^0-9]'), '');
+  if (digits.isEmpty) digits = '51973703298';
+  if (digits.length == 9) digits = '51$digits';
+
+  final uri = Uri.parse('https://wa.me/$digits?text=${Uri.encodeComponent(message)}');
+  if (await canLaunchUrl(uri)) {
+    await launchUrl(uri, mode: LaunchMode.externalApplication);
+  } else {
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('No se pudo abrir WhatsApp en este dispositivo.')),
+      );
+    }
+  }
+}
+
+// ============================================================================
+// CONTENEDOR PRINCIPAL CON BARRA INFERIOR DE 4 PESTAÑAS + BOTÓN "+ PUBLICAR"
+// ============================================================================
+
+class MainShell extends StatefulWidget {
+  const MainShell({super.key});
+
+  @override
+  State<MainShell> createState() => _MainShellState();
+}
+
+class _MainShellState extends State<MainShell> {
   int _currentIndex = 0;
 
-  final List<Widget> _screens = [
-    const HomeScreen(),        // 1. Explorar Activos
-    const BuscoMatchScreen(),   // 2. Módulo BUSCO 50/50
-    const PlaceholderScreen(title: "Operia PropAI Estimate™"), // 3. Tasador IA
-    const PlaceholderScreen(title: "Mi Perfil & Membresía"),   // 4. Mi Cuenta
-  ];
+  void _goToAccountTab() {
+    setState(() => _currentIndex = 3);
+  }
+
+  void _openPublishSheet() async {
+    final user = await getSavedUserSession();
+    if (!mounted) return;
+
+    if (user == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Inicia sesión en Mi Cuenta para publicar activos o requerimientos.'),
+          backgroundColor: kOperiaBlue,
+        ),
+      );
+      _goToAccountTab();
+      return;
+    }
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.white,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+      ),
+      builder: (_) => PublishActionSheet(user: user),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
-    const operiaBlue = Color(0xFF0B2D4A);
-    const operiaTeal = Color(0xFF0F9D8E);
+    final List<Widget> pages = [
+      ExploreScreen(onRequestLogin: _goToAccountTab),
+      BuscoScreen(onRequestLogin: _goToAccountTab),
+      const PropAIScreen(),
+      AccountScreen(),
+    ];
 
     return Scaffold(
-      body: _screens[_currentIndex],
-      // BOTÓN FLOTANTE PARA PUBLICAR NAVE O LOCAL
-      floatingActionButton: FloatingActionButton.extended(
-        backgroundColor: operiaBlue,
-        icon: const Icon(Icons.add_business, color: Colors.white, size: 20),
-        label: const Text(
-          "+ Publicar",
-          style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13),
-        ),
-        onPressed: () {
-          // Abrir formulario nativo de publicación
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text("Abriendo formulario de publicación...")),
-          );
-        },
+      body: IndexedStack(
+        index: _currentIndex,
+        children: pages,
       ),
+      floatingActionButton: _currentIndex == 3
+          ? null
+          : FloatingActionButton.extended(
+              onPressed: _openPublishSheet,
+              backgroundColor: kOperiaBlue,
+              foregroundColor: Colors.white,
+              icon: const Icon(Icons.add_business_outlined),
+              label: const Text('Publicar', style: TextStyle(fontWeight: FontWeight.w800)),
+            ),
       bottomNavigationBar: BottomNavigationBar(
         currentIndex: _currentIndex,
-        onTap: (index) => setState(() => _currentIndex = index),
+        onTap: (idx) => setState(() => _currentIndex = idx),
         type: BottomNavigationBarType.fixed,
-        selectedItemColor: operiaTeal,
-        unselectedItemColor: const Color(0xFF6B7280),
-        selectedLabelStyle: const TextStyle(fontWeight: FontWeight.bold, fontSize: 11),
-        unselectedLabelStyle: const TextStyle(fontWeight: FontWeight.w500, fontSize: 11),
+        backgroundColor: Colors.white,
+        selectedItemColor: kOperiaTeal,
+        unselectedItemColor: kOperiaGray,
+        selectedLabelStyle: const TextStyle(fontWeight: FontWeight.w700, fontSize: 12),
+        unselectedLabelStyle: const TextStyle(fontWeight: FontWeight.w500, fontSize: 12),
         items: const [
-          BottomNavigationBarItem(icon: Icon(Icons.apartment), label: "Explorar"),
-          BottomNavigationBarItem(icon: Icon(Icons.handshake_outlined), label: "BUSCO 50/50"),
-          BottomNavigationBarItem(icon: Icon(Icons.auto_awesome), label: "PropAI"),
-          BottomNavigationBarItem(icon: Icon(Icons.person_outline), label: "Mi Cuenta"),
+          BottomNavigationBarItem(icon: Icon(Icons.domain), label: 'Explorar'),
+          BottomNavigationBarItem(icon: Icon(Icons.handshake_outlined), label: 'BUSCO 50/50'),
+          BottomNavigationBarItem(icon: Icon(Icons.auto_awesome_outlined), label: 'PropAI'),
+          BottomNavigationBarItem(icon: Icon(Icons.person_outline), label: 'Mi Cuenta'),
         ],
       ),
     );
   }
 }
 
-// 1. PANTALLA PRINCIPAL: LISTA NATIVA DE PROPIEDADES DESDE MYSQL
-class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key});
+// ============================================================================
+// PESTAÑA 1: EXPLORAR (INVENTARIO REAL + FILTROS + FOTOS + PAYWALL + DETALLE)
+// ============================================================================
+
+class ExploreScreen extends StatefulWidget {
+  final VoidCallback onRequestLogin;
+  const ExploreScreen({super.key, required this.onRequestLogin});
 
   @override
-  State<HomeScreen> createState() => _HomeScreenState();
+  State<ExploreScreen> createState() => _ExploreScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> {
+class _ExploreScreenState extends State<ExploreScreen> {
   List<dynamic> _properties = [];
   bool _isLoading = true;
+  bool _isLoggedIn = false;
+  String _selectedDistrict = 'Todos';
+
+  final List<String> _poles = [
+    'Todos',
+    'Lurín',
+    'Callao',
+    'Ventanilla',
+    'Ate',
+    'Chancay',
+    'Chilca',
+  ];
 
   @override
   void initState() {
     super.initState();
-    _fetchProperties();
+    _loadAll();
   }
 
-  // CONSULTAR A MYSQL DE OPERIA.PE
-  Future<void> _fetchProperties() async {
+  Future<void> _loadAll() async {
     setState(() => _isLoading = true);
+    final user = await getSavedUserSession();
+    _isLoggedIn = user != null;
+
     try {
       final response = await http.get(
-        Uri.parse("https://operia.pe/api.php?t=${DateTime.now().millisecondsSinceEpoch}"),
+        Uri.parse('https://operia.pe/api.php?t=${DateTime.now().millisecondsSinceEpoch}'),
       );
       if (response.statusCode == 200) {
-        final data = json.decode(response.body);
-        if (data['success'] == true && data['data'] is List) {
-          setState(() {
-            _properties = data['data'];
-            _isLoading = false;
-          });
-          return;
+        final decoded = json.decode(response.body);
+        if (decoded is Map && decoded['success'] == true && decoded['data'] is List) {
+          _properties = decoded['data'];
+        } else if (decoded is List) {
+          _properties = decoded;
         }
       }
     } catch (e) {
-      debugPrint("Error al cargar propiedades: $e");
+      debugPrint('Error cargando propiedades: $e');
     }
-    setState(() => _isLoading = false);
+
+    if (mounted) {
+      setState(() => _isLoading = false);
+    }
+  }
+
+  List<dynamic> get _filteredProperties {
+    if (_selectedDistrict == 'Todos') return _properties;
+    final target = _selectedDistrict.toLowerCase();
+    return _properties.where((item) {
+      final d = (item['district'] ?? '').toString().toLowerCase();
+      final t = (item['title'] ?? '').toString().toLowerCase();
+      return d.contains(target) || t.contains(target);
+    }).toList();
   }
 
   @override
   Widget build(BuildContext context) {
-    const operiaBlue = Color(0xFF0B2D4A);
-    const operiaTeal = Color(0xFF0F9D8E);
+    final list = _filteredProperties;
 
     return Scaffold(
       appBar: AppBar(
         title: Image.network(
-          "https://operia.pe/img/logo.jpg",
-          height: 38,
-          errorBuilder: (_, __, ___) => const Text("OPERIA", style: TextStyle(fontWeight: FontWeight.w900)),
+          'https://operia.pe/img/logo.jpg',
+          height: 36,
+          errorBuilder: (_, __, ___) => const Text(
+            'OPERIA',
+            style: TextStyle(fontWeight: FontWeight.w900, letterSpacing: 1.2),
+          ),
         ),
         actions: [
           IconButton(
-            icon: const Icon(Icons.refresh, color: operiaBlue),
-            onPressed: _fetchProperties,
+            icon: const Icon(Icons.refresh, color: kOperiaBlue),
+            onPressed: _loadAll,
           ),
         ],
       ),
-      body: RefreshIndicator(
-        onRefresh: _fetchProperties,
-        color: operiaTeal,
-        child: _isLoading
-            ? const Center(child: CircularProgressIndicator(color: operiaTeal))
-            : _properties.isEmpty
-                ? const Center(child: Text("No hay activos publicados aún en Operia."))
-                : ListView.builder(
-                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                    itemCount: _properties.length,
-                    itemBuilder: (context, index) {
-                      final item = _properties[index];
-                      final isRent = item['listing_type'] == 'rent';
-                      final price = double.tryParse(item['price_usd'].toString()) ?? 0;
-                      final photo = (item['cover_image'] != null && item['cover_image'].toString().isNotEmpty)
-                          ? item['cover_image']
-                          : (item['image'] ?? '');
+      body: Column(
+        children: [
+          // Filtros rápidos por polos industriales
+          Container(
+            color: Colors.white,
+            height: 52,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              itemCount: _poles.length,
+              separatorBuilder: (_, __) => const SizedBox(width: 8),
+              itemBuilder: (context, index) {
+                final pole = _poles[index];
+                final active = _selectedDistrict == pole;
+                return ChoiceChip(
+                  label: Text(pole),
+                  selected: active,
+                  onSelected: (_) => setState(() => _selectedDistrict = pole),
+                  selectedColor: kOperiaBlue,
+                  backgroundColor: kOperiaBg,
+                  labelStyle: TextStyle(
+                    color: active ? Colors.white : kOperiaBlue,
+                    fontWeight: FontWeight.w700,
+                    fontSize: 12,
+                  ),
+                );
+              },
+            ),
+          ),
 
-                      return Card(
-                        margin: const EdgeInsets.only(bottom: 16),
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-                        elevation: 1,
-                        clipBehavior: Clip.antiAlias,
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            // FOTO REAL
-                            Container(
-                              height: 180,
-                              width: double.infinity,
-                              color: const Color(0xFFE8EDF1),
-                              child: photo.toString().startsWith('http') || photo.toString().startsWith('data:image')
-                                  ? Image.network(
-                                      photo,
-                                      fit: BoxFit.cover,
-                                      errorBuilder: (_, __, ___) => const Center(
-                                        child: Text("🏢 Operia Industrial", style: TextStyle(color: Colors.grey)),
-                                      ),
-                                    )
-                                  : const Center(
-                                      child: Text("🏢 Operia Industrial", style: TextStyle(color: Colors.grey)),
-                                    ),
-                            ),
-                            // DATOS TÉCNICOS
-                            Padding(
-                              padding: const EdgeInsets.all(14.0),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Row(
-                                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                    children: [
-                                      Text(
-                                        "📍 ${item['district'] ?? 'Lima'}",
-                                        style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.grey),
-                                      ),
-                                      Text(
-                                        "\$ ${price.toStringAsFixed(0)} USD",
-                                        style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w900, color: operiaBlue),
-                                      ),
-                                    ],
-                                  ),
-                                  const SizedBox(height: 4),
-                                  Text(
-                                    item['title'] ?? 'Inmueble Industrial',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: operiaBlue),
-                                  ),
-                                  const SizedBox(height: 8),
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                                    decoration: BoxDecoration(
-                                      color: const Color(0xFFF1F5F9),
-                                      borderRadius: BorderRadius.circular(10),
-                                    ),
-                                    child: Row(
-                                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                      children: [
-                                        Text("Área: ${item['total_area_m2']} m²", style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
-                                        Text("Alt: ${item['clear_height_m']}m", style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
-                                        Text("Zonif: ${item['zoning'] ?? 'I-2'}", style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: operiaTeal)),
-                                      ],
-                                    ),
-                                  ),
-                                ],
+          // Lista de inmuebles
+          Expanded(
+            child: RefreshIndicator(
+              onRefresh: _loadAll,
+              color: kOperiaTeal,
+              child: _isLoading
+                  ? const Center(child: CircularProgressIndicator(color: kOperiaTeal))
+                  : list.isEmpty
+                      ? ListView(
+                          children: const [
+                            SizedBox(height: 120),
+                            Center(
+                              child: Text(
+                                'No hay activos publicados en esta zona.',
+                                style: TextStyle(color: kOperiaGray, fontSize: 15),
                               ),
                             ),
                           ],
+                        )
+                      : ListView.builder(
+                          padding: const EdgeInsets.fromLTRB(16, 12, 16, 90),
+                          itemCount: list.length,
+                          itemBuilder: (context, index) {
+                            final item = Map<String, dynamic>.from(list[index]);
+                            return _buildPropertyCard(item);
+                          },
+                        ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPropertyCard(Map<String, dynamic> item) {
+    final isRent = (item['listing_type'] ?? '').toString().toLowerCase() == 'rent';
+    final price = double.tryParse((item['price_usd'] ?? '0').toString()) ?? 0;
+    final photo = extractBestPhoto(item);
+    final area = (item['total_area_m2'] ?? '-').toString();
+    final height = (item['clear_height_m'] ?? '-').toString();
+    final zoning = (item['zoning'] ?? 'I-2').toString();
+
+    return Card(
+      margin: const EdgeInsets.only(bottom: 16),
+      color: Colors.white,
+      elevation: 1.5,
+      clipBehavior: Clip.antiAlias,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      child: InkWell(
+        onTap: () {
+          Navigator.push(
+            context,
+            MaterialPageRoute(
+              builder: (_) => PropertyDetailScreen(
+                item: item,
+                isLoggedIn: _isLoggedIn,
+                onRequestLogin: () {
+                  Navigator.pop(context);
+                  widget.onRequestLogin();
+                },
+              ),
+            ),
+          );
+        },
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // Foto real decodificada (Base64 o URL)
+            Stack(
+              children: [
+                buildSmartPropertyImage(photo, height: 190),
+                Positioned(
+                  top: 12,
+                  left: 12,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                    decoration: BoxDecoration(
+                      color: isRent ? kOperiaBlue : kOperiaTeal,
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: Text(
+                      isRent ? 'ALQUILER' : 'VENTA',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.w800,
+                        fontSize: 11,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+
+            Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  // Distrito + Precio (con candado si no hay sesión)
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Row(
+                        children: [
+                          const Icon(Icons.location_on, size: 15, color: kOperiaTeal),
+                          const SizedBox(width: 4),
+                          Text(
+                            (item['district'] ?? 'Lima').toString(),
+                            style: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              color: kOperiaGray,
+                            ),
+                          ),
+                        ],
+                      ),
+                      _isLoggedIn
+                          ? Text(
+                              '\$ ${price.toStringAsFixed(0)} USD${isRent ? '/mes' : ''}',
+                              style: const TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w900,
+                                color: kOperiaBlue,
+                              ),
+                            )
+                          : GestureDetector(
+                              onTap: widget.onRequestLogin,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                decoration: BoxDecoration(
+                                  color: kOperiaTealLight,
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                                child: const Row(
+                                  children: [
+                                    Icon(Icons.lock_outline, size: 13, color: kOperiaBlue),
+                                    SizedBox(width: 4),
+                                    Text(
+                                      'Inicia sesión para ver precio',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w800,
+                                        color: kOperiaBlue,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+
+                  // Título del inmueble
+                  Text(
+                    (item['title'] ?? 'Activo Industrial B2B').toString(),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w800,
+                      color: kOperiaBlue,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+
+                  // Datos técnicos bien espaciados sin encimarse
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      _specPill('Área: $area m²', kOperiaBlue),
+                      _specPill('Altura: ${height}m', kOperiaBlue),
+                      _specPill('Zonif: $zoning', kOperiaTeal),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _specPill(String text, Color textColor) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+      decoration: BoxDecoration(
+        color: kOperiaBg,
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Text(
+        text,
+        style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: textColor),
+      ),
+    );
+  }
+}
+
+// ============================================================================
+// FICHA TÉCNICA NATIVA DE LA PROPIEDAD + BOTÓN DIRECTO WHATSAPP
+// ============================================================================
+
+class PropertyDetailScreen extends StatelessWidget {
+  final Map<String, dynamic> item;
+  final bool isLoggedIn;
+  final VoidCallback onRequestLogin;
+
+  const PropertyDetailScreen({
+    super.key,
+    required this.item,
+    required this.isLoggedIn,
+    required this.onRequestLogin,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final isRent = (item['listing_type'] ?? '').toString().toLowerCase() == 'rent';
+    final price = double.tryParse((item['price_usd'] ?? '0').toString()) ?? 0;
+    final photo = extractBestPhoto(item);
+    final title = (item['title'] ?? 'Activo Industrial OPERIA').toString();
+    final district = (item['district'] ?? 'Lima').toString();
+    final desc = (item['description'] ?? 'Activo verificado disponible para operación industrial o comercial.').toString();
+    final phone = (item['phone'] ?? item['contact_phone'] ?? item['owner_phone'] ?? '51973703298').toString();
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('FICHA TÉCNICA B2B', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
+      ),
+      body: SingleChildScrollView(
+        padding: const EdgeInsets.only(bottom: 100),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            buildSmartPropertyImage(photo, height: 250),
+
+            Padding(
+              padding: const EdgeInsets.all(18),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                        decoration: BoxDecoration(
+                          color: isRent ? kOperiaBlue : kOperiaTeal,
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(
+                          isRent ? 'ALQUILER B2B' : 'VENTA B2B',
+                          style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w800, fontSize: 11),
+                        ),
+                      ),
+                      Text(
+                        district.toUpperCase(),
+                        style: const TextStyle(color: kOperiaGray, fontWeight: FontWeight.w700, fontSize: 12),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+
+                  Text(
+                    title,
+                    style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w900, color: kOperiaBlue),
+                  ),
+                  const SizedBox(height: 14),
+
+                  // Precio o Candado
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: const Color(0xFFE2E8F0)),
+                    ),
+                    child: isLoggedIn
+                        ? Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              const Text('TARIFA OFICIAL', style: TextStyle(color: kOperiaGray, fontWeight: FontWeight.w700, fontSize: 12)),
+                              Text(
+                                '\$ ${price.toStringAsFixed(0)} USD${isRent ? ' / mes' : ''}',
+                                style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w900, color: kOperiaTeal),
+                              ),
+                            ],
+                          )
+                        : InkWell(
+                            onTap: onRequestLogin,
+                            child: const Row(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                Icon(Icons.lock, color: kOperiaBlue, size: 18),
+                                SizedBox(width: 8),
+                                Text(
+                                  'Inicia sesión para desbloquear precio y contacto',
+                                  style: TextStyle(color: kOperiaBlue, fontWeight: FontWeight.w800, fontSize: 13),
+                                ),
+                              ],
+                            ),
+                          ),
+                  ),
+                  const SizedBox(height: 18),
+
+                  // Cuadro técnico
+                  const Text('ESPECIFICACIONES TÉCNICAS', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: kOperiaGray, letterSpacing: 0.8)),
+                  const SizedBox(height: 10),
+                  GridView.count(
+                    crossAxisCount: 2,
+                    shrinkWrap: true,
+                    physics: const NeverScrollableScrollPhysics(),
+                    childAspectRatio: 2.3,
+                    crossAxisSpacing: 10,
+                    mainAxisSpacing: 10,
+                    children: [
+                      _techTile('Área Total', '${item['total_area_m2'] ?? '-'} m²'),
+                      _techTile('Altura Libre', '${item['clear_height_m'] ?? '-'} m'),
+                      _techTile('Zonificación', '${item['zoning'] ?? 'I-2'}'),
+                      _techTile('Tipo / Universo', '${item['property_type'] ?? item['universe'] ?? 'Industrial'}'),
+                    ],
+                  ),
+                  const SizedBox(height: 20),
+
+                  // Memoria descriptiva
+                  const Text('MEMORIA DESCRIPTIVA', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: kOperiaGray, letterSpacing: 0.8)),
+                  const SizedBox(height: 8),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(16),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Text(
+                      desc,
+                      style: const TextStyle(fontSize: 14, color: Color(0xFF334155), height: 1.5),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+      bottomSheet: Container(
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+        decoration: const BoxDecoration(
+          color: Colors.white,
+          border: Border(top: BorderSide(color: Color(0xFFE2E8F0))),
+        ),
+        child: SizedBox(
+          width: double.infinity,
+          child: ElevatedButton.icon(
+            onPressed: () {
+              if (!isLoggedIn) {
+                onRequestLogin();
+                return;
+              }
+              openWhatsApp(
+                context,
+                phone,
+                'Hola, vi en el App de OPERIA el activo "$title" en $district y deseo coordinar visita o ficha técnica.',
+              );
+            },
+            icon: Icon(isLoggedIn ? Icons.chat : Icons.lock_outline),
+            label: Text(
+              isLoggedIn ? 'CONTACTAR POR WHATSAPP' : 'INICIAR SESIÓN PARA CONTACTAR',
+              style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 14),
+            ),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: isLoggedIn ? const Color(0xFF16A34A) : kOperiaBlue,
+              foregroundColor: Colors.white,
+              padding: const EdgeInsets.symmetric(vertical: 15),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _techTile(String label, String value) {
+    return Container(
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: const Color(0xFFE2E8F0)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Text(label, style: const TextStyle(fontSize: 11, color: kOperiaGray, fontWeight: FontWeight.w600)),
+          const SizedBox(height: 2),
+          Text(
+            value,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w800, color: kOperiaBlue),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ============================================================================
+// PESTAÑA 2: MÓDULO BUSCO 50/50 CONECTADO A MYSQL
+// ============================================================================
+
+class BuscoScreen extends StatefulWidget {
+  final VoidCallback onRequestLogin;
+  const BuscoScreen({super.key, required this.onRequestLogin});
+
+  @override
+  State<BuscoScreen> createState() => _BuscoScreenState();
+}
+
+class _BuscoScreenState extends State<BuscoScreen> {
+  List<dynamic> _requirements = [];
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _fetchRequirements();
+  }
+
+  Future<void> _fetchRequirements() async {
+    setState(() => _loading = true);
+    try {
+      final res = await http.get(
+        Uri.parse('https://operia.pe/api.php?action=get_requirements&t=${DateTime.now().millisecondsSinceEpoch}'),
+      );
+      if (res.statusCode == 200) {
+        final decoded = json.decode(res.body);
+        if (decoded is Map && decoded['data'] is List) {
+          _requirements = decoded['data'];
+        } else if (decoded is List) {
+          _requirements = decoded;
+        }
+      }
+    } catch (e) {
+      debugPrint('Error cargando BUSCO: $e');
+    }
+    if (mounted) setState(() => _loading = false);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Módulo BUSCO (50/50)', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 18)),
+        actions: [
+          IconButton(icon: const Icon(Icons.refresh), onPressed: _fetchRequirements),
+        ],
+      ),
+      body: RefreshIndicator(
+        onRefresh: _fetchRequirements,
+        color: kOperiaTeal,
+        child: _loading
+            ? const Center(child: CircularProgressIndicator(color: kOperiaTeal))
+            : _requirements.isEmpty
+                ? ListView(
+                    padding: const EdgeInsets.all(32),
+                    children: const [
+                      SizedBox(height: 80),
+                      Icon(Icons.handshake_outlined, size: 54, color: kOperiaTeal),
+                      SizedBox(height: 16),
+                      Text(
+                        'Muro de Co-Brokerage 50/50',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: kOperiaBlue),
+                      ),
+                      SizedBox(height: 8),
+                      Text(
+                        'Aún no hay requerimientos corporativos activos. Toca "+ Publicar" para registrar lo que busca tu cliente.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: kOperiaGray, fontSize: 14),
+                      ),
+                    ],
+                  )
+                : ListView.builder(
+                    padding: const EdgeInsets.fromLTRB(16, 14, 16, 90),
+                    itemCount: _requirements.length,
+                    itemBuilder: (context, index) {
+                      final req = Map<String, dynamic>.from(_requirements[index]);
+                      final district = (req['district'] ?? 'Lima').toString();
+                      final area = (req['area_m2'] ?? req['min_area'] ?? '-').toString();
+                      final op = (req['operation'] ?? req['listing_type'] ?? 'Alquiler').toString();
+                      final type = (req['property_type'] ?? req['category'] ?? 'Almacén / Local').toString();
+                      final desc = (req['description'] ?? req['details'] ?? 'Requerimiento corporativo verificado.').toString();
+
+                      return Card(
+                        margin: const EdgeInsets.only(bottom: 14),
+                        color: Colors.white,
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                        child: Padding(
+                          padding: const EdgeInsets.all(16),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                children: [
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                    decoration: BoxDecoration(
+                                      color: kOperiaTealLight,
+                                      borderRadius: BorderRadius.circular(6),
+                                    ),
+                                    child: Text(
+                                      'CO-BROKERAGE 50/50 · ${op.toUpperCase()}',
+                                      style: const TextStyle(color: kOperiaTeal, fontWeight: FontWeight.w800, fontSize: 11),
+                                    ),
+                                  ),
+                                  const Row(
+                                    children: [
+                                      Icon(Icons.verified_user, size: 14, color: kOperiaBlue),
+                                      SizedBox(width: 4),
+                                      Text('Broker Verificado', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: kOperiaBlue)),
+                                    ],
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 10),
+                              Text(
+                                'Busco $type en $district ($area m²)',
+                                style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: kOperiaBlue),
+                              ),
+                              const SizedBox(height: 6),
+                              Text(desc, style: const TextStyle(fontSize: 13, color: Color(0xFF475569))),
+                              const SizedBox(height: 12),
+                              SizedBox(
+                                width: double.infinity,
+                                child: OutlinedButton.icon(
+                                  onPressed: () => openWhatsApp(
+                                    context,
+                                    '51973703298',
+                                    'Hola Operia, tengo un activo compatible para el requerimiento BUSCO 50/50: $type en $district ($area m²).',
+                                  ),
+                                  icon: const Icon(Icons.handshake, size: 18),
+                                  label: const Text('TENGO EL INMUEBLE (50/50)', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 12)),
+                                  style: OutlinedButton.styleFrom(
+                                    foregroundColor: kOperiaBlue,
+                                    side: const BorderSide(color: kOperiaBlue),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       );
                     },
@@ -259,28 +950,331 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 }
 
-// 2. PANTALLA BUSCO 50/50 CON MATCH NATIVO
-class BuscoMatchScreen extends StatelessWidget {
-  const BuscoMatchScreen({super.key});
+// ============================================================================
+// PESTAÑA 3: OPERIA PROPAI ESTIMATE™ (TASADOR INDUSTRIAL INTERACTIVO)
+// ============================================================================
+
+class PropAIScreen extends StatefulWidget {
+  const PropAIScreen({super.key});
+
+  @override
+  State<PropAIScreen> createState() => _PropAIScreenState();
+}
+
+class _PropAIScreenState extends State<PropAIScreen> {
+  String _district = 'Lurín';
+  String _universe = 'Almacén Industrial';
+  String _operation = 'Alquiler';
+  final _areaCtrl = TextEditingController(text: '1500');
+  Map<String, dynamic>? _result;
+
+  final Map<String, double> _baseRentPerM2 = {
+    'Lurín': 5.8,
+    'Callao': 6.9,
+    'Ventanilla': 4.8,
+    'Ate': 6.5,
+    'Chilca': 4.4,
+    'Chancay': 5.2,
+    'Huachipa': 5.5,
+    'Cercado de Lima': 7.4,
+    'San Isidro': 16.5,
+    'Surco': 13.5,
+    'San Miguel': 11.0,
+    'Los Olivos': 7.2,
+  };
+
+  void _calculate() {
+    final area = double.tryParse(_areaCtrl.text.trim()) ?? 1000;
+    double rate = _baseRentPerM2[_district] ?? 6.0;
+
+    if (_universe == 'Terreno Industrial') rate *= 0.45;
+    if (_universe == 'Local Comercial') rate *= 1.45;
+    if (_universe == 'Oficina Corporativa') rate *= 1.6;
+
+    double lowPerM2 = rate * 0.90;
+    double highPerM2 = rate * 1.12;
+
+    if (_operation == 'Venta') {
+      lowPerM2 = lowPerM2 * 135;
+      highPerM2 = highPerM2 * 155;
+    }
+
+    setState(() {
+      _result = {
+        'lowM2': lowPerM2,
+        'highM2': highPerM2,
+        'lowTotal': lowPerM2 * area,
+        'highTotal': highPerM2 * area,
+        'confidence': (area >= 300 && area <= 15000) ? 'ALTA (91%)' : 'MEDIA (79%)',
+        'absorption': _operation == 'Alquiler' ? '45 - 75 días' : '90 - 150 días',
+      };
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text("Módulo BUSCO (50/50)", style: TextStyle(fontWeight: FontWeight.w900))),
-      body: const Center(child: Text("Muro de Co-Brokerage 50/50 Conectado a Operia.")),
+      appBar: AppBar(
+        title: const Text('Operia PropAI Estimate™', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 18)),
+      ),
+      body: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(18, 16, 18, 100),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Container(
+              padding: const EdgeInsets.all(18),
+              decoration: BoxDecoration(
+                color: kOperiaBlue,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: const Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('INTELIGENCIA DE MERCADO B2B', style: TextStyle(color: kOperiaTeal, fontWeight: FontWeight.w800, fontSize: 11, letterSpacing: 1)),
+                  SizedBox(height: 6),
+                  Text(
+                    'Estima la tarifa por m² y rango comercial de cualquier activo industrial o corporativo.',
+                    style: TextStyle(color: Colors.white, fontSize: 14, height: 1.4),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 16),
+
+            Container(
+              padding: const EdgeInsets.all(18),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Column(
+                children: [
+                  DropdownButtonFormField<String>(
+                    value: _district,
+                    decoration: const InputDecoration(labelText: 'Distrito / Polo Logístico', border: OutlineInputBorder()),
+                    items: _baseRentPerM2.keys.map((d) => DropdownMenuItem(value: d, child: Text(d))).toList(),
+                    onChanged: (v) => setState(() => _district = v!),
+                  ),
+                  const SizedBox(height: 14),
+                  DropdownButtonFormField<String>(
+                    value: _universe,
+                    decoration: const InputDecoration(labelText: 'Tipo de Activo', border: OutlineInputBorder()),
+                    items: const [
+                      DropdownMenuItem(value: 'Almacén Industrial', child: Text('Almacén / Nave Industrial')),
+                      DropdownMenuItem(value: 'Terreno Industrial', child: Text('Terreno Industrial / Logístico')),
+                      DropdownMenuItem(value: 'Local Comercial', child: Text('Local Comercial Puerta a Calle')),
+                      DropdownMenuItem(value: 'Oficina Corporativa', child: Text('Oficina Corporativa')),
+                    ],
+                    onChanged: (v) => setState(() => _universe = v!),
+                  ),
+                  const SizedBox(height: 14),
+                  DropdownButtonFormField<String>(
+                    value: _operation,
+                    decoration: const InputDecoration(labelText: 'Operación', border: OutlineInputBorder()),
+                    items: const [
+                      DropdownMenuItem(value: 'Alquiler', child: Text('Alquiler Mensual (USD)')),
+                      DropdownMenuItem(value: 'Venta', child: Text('Venta Total (USD)')),
+                    ],
+                    onChanged: (v) => setState(() => _operation = v!),
+                  ),
+                  const SizedBox(height: 14),
+                  TextField(
+                    controller: _areaCtrl,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(labelText: 'Área Total (m²)', border: OutlineInputBorder()),
+                  ),
+                  const SizedBox(height: 18),
+                  SizedBox(
+                    width: double.infinity,
+                    child: ElevatedButton.icon(
+                      onPressed: _calculate,
+                      icon: const Icon(Icons.auto_awesome),
+                      label: const Text('GENERAR DICTAMEN PROPAI', style: TextStyle(fontWeight: FontWeight.w800)),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: kOperiaTeal,
+                        foregroundColor: Colors.white,
+                        padding: const EdgeInsets.symmetric(vertical: 15),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+
+            if (_result != null) ...[
+              const SizedBox(height: 18),
+              Container(
+                padding: const EdgeInsets.all(20),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: kOperiaTeal, width: 1.5),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('DICTAMEN: $_universe EN ${_district.toUpperCase()}', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: kOperiaTeal)),
+                    const SizedBox(height: 10),
+                    Text(
+                      '\$${_result!['lowTotal'].toStringAsFixed(0)} — \$${_result!['highTotal'].toStringAsFixed(0)} USD',
+                      style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w900, color: kOperiaBlue),
+                    ),
+                    Text(
+                      'Tarifa estimada: \$${_result!['lowM2'].toStringAsFixed(2)} a \$${_result!['highM2'].toStringAsFixed(2)} USD / m²',
+                      style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: kOperiaGray),
+                    ),
+                    const Divider(height: 24),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text('Confianza: ${_result!['confidence']}', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: kOperiaBlue)),
+                        Text('Absorción: ${_result!['absorption']}', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: kOperiaTeal)),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
     );
   }
 }
 
-class PlaceholderScreen extends StatelessWidget {
-  final String title;
-  const PlaceholderScreen({super.key, required this.title});
+// ============================================================================
+// MODAL DEL BOTÓN "+ PUBLICAR" (ACTIVO O REQUERIMIENTO 50/50)
+// ============================================================================
+
+class PublishActionSheet extends StatefulWidget {
+  final Map<String, dynamic> user;
+  const PublishActionSheet({super.key, required this.user});
+
+  @override
+  State<PublishActionSheet> createState() => _PublishActionSheetState();
+}
+
+class _PublishActionSheetState extends State<PublishActionSheet> {
+  final _titleCtrl = TextEditingController();
+  final _districtCtrl = TextEditingController(text: 'Lurín');
+  final _areaCtrl = TextEditingController();
+  final _priceCtrl = TextEditingController();
+  final _heightCtrl = TextEditingController(text: '9');
+  final _descCtrl = TextEditingController();
+  String _op = 'rent';
+  bool _sending = false;
+
+  Future<void> _submitProperty() async {
+    if (_titleCtrl.text.trim().isEmpty || _areaCtrl.text.trim().isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Completa el título y el metraje en m².')),
+      );
+      return;
+    }
+
+    setState(() => _sending = true);
+    try {
+      final res = await http.post(
+        Uri.parse('https://operia.pe/api.php?action=create_property'),
+        headers: {'Content-Type': 'application/json'},
+        body: json.encode({
+          'user_id': widget.user['id'] ?? 1,
+          'title': _titleCtrl.text.trim(),
+          'district': _districtCtrl.text.trim(),
+          'listing_type': _op,
+          'total_area_m2': double.tryParse(_areaCtrl.text.trim()) ?? 0,
+          'price_usd': double.tryParse(_priceCtrl.text.trim()) ?? 0,
+          'clear_height_m': double.tryParse(_heightCtrl.text.trim()) ?? 9,
+          'zoning': 'I-2',
+          'description': _descCtrl.text.trim(),
+        }),
+      );
+
+      if (mounted) {
+        Navigator.pop(context);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: kOperiaTeal,
+            content: Text(
+              res.statusCode == 200
+                  ? 'Activo enviado a OPERIA. Un agente especializado se pondrá en contacto contigo.'
+                  : 'No se pudo publicar. Intenta desde operia.pe/publish.html',
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _sending = false);
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Error de red: $e')));
+      }
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: Text(title, style: const TextStyle(fontWeight: FontWeight.w900))),
-      body: Center(child: Text(title, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold))),
+    return Padding(
+      padding: EdgeInsets.only(
+        left: 20,
+        right: 20,
+        top: 20,
+        bottom: MediaQuery.of(context).viewInsets.bottom + 24,
+      ),
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text('PUBLICAR ACTIVO B2B', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w900, color: kOperiaBlue)),
+            const SizedBox(height: 4),
+            const Text('Exclusivo industrial, comercial, terrenos y corporativo.', style: TextStyle(fontSize: 12, color: kOperiaGray)),
+            const SizedBox(height: 14),
+            TextField(controller: _titleCtrl, decoration: const InputDecoration(labelText: 'Título del inmueble (Ej. Almacén en Lurín)', border: OutlineInputBorder())),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(child: TextField(controller: _districtCtrl, decoration: const InputDecoration(labelText: 'Distrito', border: OutlineInputBorder()))),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: DropdownButtonFormField<String>(
+                    value: _op,
+                    decoration: const InputDecoration(labelText: 'Operación', border: OutlineInputBorder()),
+                    items: const [
+                      DropdownMenuItem(value: 'rent', child: Text('Alquiler')),
+                      DropdownMenuItem(value: 'sale', child: Text('Venta')),
+                    ],
+                    onChanged: (v) => setState(() => _op = v!),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(child: TextField(controller: _areaCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Área (m²)', border: OutlineInputBorder()))),
+                const SizedBox(width: 10),
+                Expanded(child: TextField(controller: _priceCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Precio USD', border: OutlineInputBorder()))),
+              ],
+            ),
+            const SizedBox(height: 10),
+            TextField(controller: _descCtrl, maxLines: 2, decoration: const InputDecoration(labelText: 'Descripción técnica', border: OutlineInputBorder())),
+            const SizedBox(height: 16),
+            ElevatedButton(
+              onPressed: _sending ? null : _submitProperty,
+              style: ElevatedButton.styleFrom(
+                backgroundColor: kOperiaTeal,
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(vertical: 15),
+              ),
+              child: _sending
+                  ? const SizedBox(height: 18, width: 18, child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2))
+                  : const Text('PUBLICAR EN OPERIA', style: TextStyle(fontWeight: FontWeight.w800)),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

@@ -3,6 +3,7 @@ import '../models/property_model.dart';
 import '../services/api_service.dart';
 import 'detail_screen.dart';
 import 'auth_screen.dart';
+import 'account_screen.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});

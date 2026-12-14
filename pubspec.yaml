@@ -1,7 +1,7 @@
 name: operia
 description: "Operia - Espacios para tu operación e inversión. App B2B Inmobiliaria."
 publish_to: "none"
-version: 1.0.0+2
+version: 1.0.0+3
 
 environment:
   sdk: ">=3.0.0 <4.0.0"
@@ -10,13 +10,13 @@ dependencies:
   flutter:
     sdk: flutter
   # Conexión con tu base de datos MySQL (api.php)
-  http: ^1.2.0
+  http: ^1.6.0
   # Almacenamiento local de sesión y tokens
-  shared_preferences: ^2.2.2
+  shared_preferences: ^2.5.3
   # Apertura de WhatsApp y llamadas directas
   url_launcher: ^6.2.4
   # Cámara y galería de fotos nativa para publicar naves
-  image_picker: ^1.0.7
+  # image_picker: ^1.0.7
   # Carga rápida y caché de fotos reales
   cached_network_image: ^3.3.1
   
