@@ -228,7 +228,7 @@ class _MainShellState extends State<MainShell> {
       ExploreScreen(onRequestLogin: _goToAccountTab),
       BuscoScreen(onRequestLogin: _goToAccountTab),
       const PropAIScreen(),
-      AccountScreen(),
+      AccountScreen(onSessionChanged: () => setState(() {})),
     ];
 
     return Scaffold(

@@ -1,40 +1,38 @@
-import 'dart:convert';
 import 'package:flutter/material.dart';
-import 'package:http/http.dart' as http;
-import 'package:shared_preferences/shared_preferences.dart';
+import '../services/auth_service.dart';
 
 class AccountScreen extends StatefulWidget {
-  const AccountScreen({Key? key}) : super(key: key);
+  final VoidCallback? onSessionChanged;
+  const AccountScreen({super.key, this.onSessionChanged});
 
   @override
   State<AccountScreen> createState() => _AccountScreenState();
 }
 
 class _AccountScreenState extends State<AccountScreen> {
-  // Paleta Oficial Operia Q1 2026
   static const Color azulOperia = Color(0xFF0B2D4A);
   static const Color tealOperia = Color(0xFF0F9D8E);
+  static const Color tealClaro = Color(0xFFE6F6F4);
   static const Color grisFondo = Color(0xFFF1F5F9);
   static const Color grisTexto = Color(0xFF6B7280);
 
   bool _isLoading = true;
-  bool _isLoggedIn = false;
-  bool _isLoginTab = true; // true = Login, false = Registro
-  bool _obscurePassword = true;
+  Map<String, dynamic>? _user;
+  bool _biometricAvailable = false;
+  bool _faceIdEnabled = false;
+  bool _canLoginWithFaceId = false;
 
-  Map<String, dynamic>? _userData;
+  bool _isLoginTab = true;
+  bool _submitting = false;
+  bool _obscurePass = true;
+  final _formKey = GlobalKey<FormState>();
 
-  // Controladores Login
-  final TextEditingController _loginEmailCtrl = TextEditingController();
-  final TextEditingController _loginPassCtrl = TextEditingController();
-
-  // Controladores Registro
-  final TextEditingController _regNameCtrl = TextEditingController();
-  final TextEditingController _regEmailCtrl = TextEditingController();
-  final TextEditingController _regPhoneCtrl = TextEditingController();
-  final TextEditingController _regDniCtrl = TextEditingController();
-  final TextEditingController _regPassCtrl = TextEditingController();
-  String _regRole = 'broker';
+  final _emailCtrl = TextEditingController();
+  final _passCtrl = TextEditingController();
+  final _nameCtrl = TextEditingController();
+  final _phoneCtrl = TextEditingController();
+  final _dniCtrl = TextEditingController();
+  String _selectedRole = 'broker';
 
   @override
   void initState() {
@@ -42,145 +40,191 @@ class _AccountScreenState extends State<AccountScreen> {
     _checkSession();
   }
 
-  @override
-  void dispose() {
-    _loginEmailCtrl.dispose();
-    _loginPassCtrl.dispose();
-    _regNameCtrl.dispose();
-    _regEmailCtrl.dispose();
-    _regPhoneCtrl.dispose();
-    _regDniCtrl.dispose();
-    _regPassCtrl.dispose();
-    super.dispose();
-  }
-
   Future<void> _checkSession() async {
-    final prefs = await SharedPreferences.getInstance();
-    final rawUser = prefs.getString('operia_user_session');
+    setState(() => _isLoading = true);
+    final user = await AuthService.getCurrentUser();
+    final bioAvail = await AuthService.isBiometricAvailable();
+    final bioEnabled = await AuthService.isFaceIdEnabled();
+    final canQuickBio = await AuthService.hasSavedBiometricCredentials();
 
-    if (rawUser != null) {
+    if (mounted) {
       setState(() {
-        _isLoggedIn = true;
-        _userData = jsonDecode(rawUser);
+        _user = user;
+        _biometricAvailable = bioAvail;
+        _faceIdEnabled = bioEnabled;
+        _canLoginWithFaceId = canQuickBio;
         _isLoading = false;
       });
+    }
+  }
+
+  Future<void> _handleSubmit() async {
+    if (!_formKey.currentState!.validate()) return;
+    setState(() => _submitting = true);
+
+    Map<String, dynamic> res;
+    if (_isLoginTab) {
+      res = await AuthService.login(_emailCtrl.text, _passCtrl.text);
     } else {
-      setState(() {
-        _isLoggedIn = false;
-        _userData = null;
-        _isLoading = false;
-      });
-    }
-  }
-
-  Future<void> _executeLogin() async {
-    final email = _loginEmailCtrl.text.trim();
-    final password = _loginPassCtrl.text.trim();
-
-    if (email.isEmpty || password.isEmpty) {
-      _showMessage('Ingresa tu correo y contraseña.');
-      return;
-    }
-
-    setState(() => _isLoading = true);
-
-    try {
-      final response = await http.post(
-        Uri.parse('https://operia.pe/api.php?action=login'),
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({
-          'email': email,
-          'password': password,
-        }),
+      res = await AuthService.register(
+        name: _nameCtrl.text,
+        email: _emailCtrl.text,
+        password: _passCtrl.text,
+        phone: _phoneCtrl.text,
+        role: _selectedRole,
+        dni: _dniCtrl.text,
       );
+    }
 
-      final data = jsonDecode(response.body);
+    if (!mounted) return;
+    setState(() => _submitting = false);
 
-      if (response.statusCode == 200 && data['success'] == true) {
-        final prefs = await SharedPreferences.getInstance();
-        await prefs.setString('operia_user_session', jsonEncode(data['user']));
-
-        setState(() {
-          _isLoggedIn = true;
-          _userData = data['user'];
-        });
-
-        _showMessage('¡Bienvenido a Operia!');
-      } else {
-        _showMessage(data['message'] ?? 'Credenciales no válidas.');
-      }
-    } catch (e) {
-      _showMessage('No se pudo conectar con el servidor de Operia.');
-    } finally {
-      setState(() => _isLoading = false);
+    if (res['success'] == true) {
+      await _checkSession();
+      widget.onSessionChanged?.call();
+      _showSnack(_isLoginTab ? 'Bienvenido a OPERIA' : 'Cuenta B2B creada con éxito');
+    } else {
+      _showSnack(res['message'] ?? 'No se pudo completar la operación', isError: true);
     }
   }
 
-  Future<void> _executeRegister() async {
-    final name = _regNameCtrl.text.trim();
-    final email = _regEmailCtrl.text.trim();
-    final phone = _regPhoneCtrl.text.trim();
-    final dni = _regDniCtrl.text.trim();
-    final password = _regPassCtrl.text.trim();
+  Future<void> _handleFaceIdLogin() async {
+    setState(() => _submitting = true);
+    final res = await AuthService.loginWithFaceId();
+    if (!mounted) return;
+    setState(() => _submitting = false);
 
-    if (name.isEmpty || email.isEmpty || phone.isEmpty || password.isEmpty) {
-      _showMessage('Completa todos los campos obligatorios.');
-      return;
-    }
-
-    setState(() => _isLoading = true);
-
-    try {
-      final response = await http.post(
-        Uri.parse('https://operia.pe/api.php?action=register'),
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({
-          'name': name,
-          'email': email,
-          'phone': phone,
-          'dni': dni,
-          'role': _regRole,
-          'password': password,
-        }),
-      );
-
-      final data = jsonDecode(response.body);
-
-      if (response.statusCode == 200 && data['success'] == true) {
-        _showMessage('Cuenta creada con éxito. Inicia sesión ahora.');
-        setState(() {
-          _isLoginTab = true;
-          _loginEmailCtrl.text = email;
-        });
-      } else {
-        _showMessage(data['message'] ?? 'No se pudo crear la cuenta.');
-      }
-    } catch (e) {
-      _showMessage('Error de red al registrar.');
-    } finally {
-      setState(() => _isLoading = false);
+    if (res['success'] == true) {
+      await _checkSession();
+      widget.onSessionChanged?.call();
+      _showSnack('Sesión desbloqueada con Face ID');
+    } else {
+      _showSnack(res['message'] ?? 'No se pudo autenticar', isError: true);
     }
   }
 
-  Future<void> _logout() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove('operia_user_session');
-
-    setState(() {
-      _isLoggedIn = false;
-      _userData = null;
-      _loginEmailCtrl.clear();
-      _loginPassCtrl.clear();
-    });
-
-    _showMessage('Has cerrado sesión correctamente.');
+  Future<void> _toggleFaceId(bool value) async {
+    await AuthService.setFaceIdEnabled(value);
+    setState(() => _faceIdEnabled = value);
+    _showSnack(value ? 'Face ID activado para futuros ingresos' : 'Face ID desactivado');
   }
 
-  void _showMessage(String text) {
+  Future<void> _handleLogout() async {
+    await AuthService.logout();
+    _passCtrl.clear();
+    await _checkSession();
+    widget.onSessionChanged?.call();
+    _showSnack('Sesión cerrada');
+  }
+
+  void _showRecoverPasswordDialog() {
+    final recEmailCtrl = TextEditingController(text: _emailCtrl.text);
+    bool sending = false;
+
+    showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlgState) => AlertDialog(
+          title: const Text('Recuperar Contraseña', style: TextStyle(fontWeight: FontWeight.w800, color: azulOperia)),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                'Ingresa tu correo registrado y enviaremos una contraseña temporal a tu bandeja.',
+                style: TextStyle(fontSize: 13, color: grisTexto),
+              ),
+              const SizedBox(height: 14),
+              TextField(
+                controller: recEmailCtrl,
+                keyboardType: TextInputType.emailAddress,
+                decoration: const InputDecoration(
+                  labelText: 'Correo electrónico',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancelar')),
+            ElevatedButton(
+              onPressed: sending
+                  ? null
+                  : () async {
+                      if (!recEmailCtrl.text.contains('@')) return;
+                      setDlgState(() => sending = true);
+                      final res = await AuthService.recoverPassword(recEmailCtrl.text);
+                      if (ctx.mounted) Navigator.pop(ctx);
+                      _showSnack(res['message'] ?? 'Solicitud procesada', isError: res['success'] != true);
+                    },
+              style: ElevatedButton.styleFrom(backgroundColor: tealOperia, foregroundColor: Colors.white),
+              child: Text(sending ? 'Enviando...' : 'Enviar clave'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _showChangePasswordDialog() {
+    final currCtrl = TextEditingController();
+    final newCtrl = TextEditingController();
+    bool saving = false;
+
+    showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlgState) => AlertDialog(
+          title: const Text('Cambiar Contraseña', style: TextStyle(fontWeight: FontWeight.w800, color: azulOperia)),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: currCtrl,
+                obscureText: true,
+                decoration: const InputDecoration(labelText: 'Contraseña actual', border: OutlineInputBorder()),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: newCtrl,
+                obscureText: true,
+                decoration: const InputDecoration(labelText: 'Nueva contraseña (mín. 6)', border: OutlineInputBorder()),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancelar')),
+            ElevatedButton(
+              onPressed: saving
+                  ? null
+                  : () async {
+                      if (newCtrl.text.length < 6) {
+                        _showSnack('La nueva contraseña debe tener mínimo 6 caracteres', isError: true);
+                        return;
+                      }
+                      setDlgState(() => saving = true);
+                      final res = await AuthService.changePassword(
+                        email: (_user?['email'] ?? '').toString(),
+                        currentPassword: currCtrl.text,
+                        newPassword: newCtrl.text,
+                      );
+                      if (ctx.mounted) Navigator.pop(ctx);
+                      _showSnack(res['message'] ?? 'Listo', isError: res['success'] != true);
+                    },
+              style: ElevatedButton.styleFrom(backgroundColor: tealOperia, foregroundColor: Colors.white),
+              child: Text(saving ? 'Guardando...' : 'Actualizar'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _showSnack(String message, {bool isError = false}) {
+    if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text(text),
-        backgroundColor: azulOperia,
+        content: Text(message, style: const TextStyle(fontWeight: FontWeight.w600)),
+        backgroundColor: isError ? Colors.red[800] : tealOperia,
         behavior: SnackBarBehavior.floating,
       ),
     );
@@ -191,9 +235,7 @@ class _AccountScreenState extends State<AccountScreen> {
     if (_isLoading) {
       return const Scaffold(
         backgroundColor: grisFondo,
-        body: Center(
-          child: CircularProgressIndicator(color: azulOperia),
-        ),
+        body: Center(child: CircularProgressIndicator(color: tealOperia)),
       );
     }
 
@@ -201,111 +243,116 @@ class _AccountScreenState extends State<AccountScreen> {
       backgroundColor: grisFondo,
       appBar: AppBar(
         backgroundColor: Colors.white,
-        elevation: 0.5,
+        elevation: 0,
         title: Text(
-          _isLoggedIn ? 'Mi Perfil Corporativo' : 'Acceso Operia B2B',
-          style: const TextStyle(
-            color: azulOperia,
-            fontWeight: FontWeight.bold,
-            fontSize: 18,
-          ),
+          _user != null ? 'Mi Perfil Corporativo' : 'Mi Cuenta B2B',
+          style: const TextStyle(color: azulOperia, fontWeight: FontWeight.w900, fontSize: 18),
         ),
         centerTitle: true,
       ),
-      body: SafeArea(
-        child: _isLoggedIn ? _buildUserProfile() : _buildAuthForm(),
-      ),
+      body: _user != null ? _buildProfileView() : _buildAuthForm(),
     );
   }
 
-  Widget _buildUserProfile() {
-    final name = _userData?['name'] ?? 'Usuario Operia';
-    final email = _userData?['email'] ?? '-';
-    final role = (_userData?['role'] ?? 'Broker').toString().toUpperCase();
-    final phone = _userData?['phone'] ?? _userData?['whatsapp'] ?? 'No registrado';
-    final dni = _userData?['dni'] ?? 'No registrado';
+  // ================= VISTA DE PERFIL LOGUEADO =================
+  Widget _buildProfileView() {
+    final rawName = (_user?['full_name'] ?? _user?['name'] ?? '').toString().trim();
+    final displayName = rawName.isNotEmpty ? rawName : 'Usuario Operia';
+    final email = (_user?['email'] ?? '').toString();
+    final role = (_user?['role'] ?? 'persona').toString().toUpperCase();
+    final rawPhone = (_user?['phone'] ?? _user?['whatsapp'] ?? '').toString().trim();
+    final phone = rawPhone.isNotEmpty ? rawPhone : 'No registrado';
+    final rawDni = (_user?['dni'] ?? _user?['ruc'] ?? '').toString().trim();
+    final dni = rawDni.isNotEmpty ? rawDni : 'No registrado';
 
     return SingleChildScrollView(
-      padding: const EdgeInsets.all(20.0),
+      padding: const EdgeInsets.fromLTRB(20, 18, 20, 40),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Container(
-            padding: const EdgeInsets.all(24.0),
+            padding: const EdgeInsets.all(24),
             decoration: BoxDecoration(
               color: Colors.white,
-              borderRadius: BorderRadius.circular(16),
+              borderRadius: BorderRadius.circular(18),
+              boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.04), blurRadius: 10, offset: const Offset(0, 4))],
             ),
             child: Column(
               children: [
-                CircleAvatar(
+                const CircleAvatar(
                   radius: 36,
-                  backgroundColor: azulOperia.withOpacity(0.1),
-                  child: const Icon(Icons.business_center, size: 36, color: azulOperia),
+                  backgroundColor: Color(0xFFE8EDF1),
+                  child: Icon(Icons.work, size: 32, color: azulOperia),
                 ),
                 const SizedBox(height: 14),
-                Text(
-                  name,
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(
-                    fontSize: 20,
-                    fontWeight: FontWeight.bold,
-                    color: azulOperia,
-                  ),
-                ),
+                Text(displayName, style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w900, color: azulOperia), textAlign: TextAlign.center),
                 const SizedBox(height: 4),
-                Text(
-                  email,
-                  style: const TextStyle(fontSize: 14, color: grisTexto),
-                ),
+                Text(email, style: const TextStyle(fontSize: 14, color: grisTexto)),
                 const SizedBox(height: 12),
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFFE6F6F4),
-                    borderRadius: BorderRadius.circular(20),
-                  ),
-                  child: Text(
-                    'ROL: $role',
-                    style: const TextStyle(
-                      color: tealOperia,
-                      fontWeight: FontWeight.bold,
-                      fontSize: 12,
-                    ),
-                  ),
+                  decoration: BoxDecoration(color: tealClaro, borderRadius: BorderRadius.circular(30)),
+                  child: Text('ROL: $role', style: const TextStyle(color: tealOperia, fontWeight: FontWeight.w800, fontSize: 12)),
                 ),
               ],
             ),
           ),
           const SizedBox(height: 16),
+
           Container(
-            padding: const EdgeInsets.all(20.0),
-            decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(16),
-            ),
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(18)),
             child: Column(
               children: [
-                _buildInfoRow(Icons.phone, 'Teléfono / WhatsApp', phone),
-                const Divider(height: 24),
-                _buildInfoRow(Icons.badge_outlined, 'DNI / RUC', dni),
-                const Divider(height: 24),
-                _buildInfoRow(Icons.verified_user_outlined, 'Verificación', 'Nivel 1 • Verificado'),
+                _infoRow(Icons.phone_outlined, 'Teléfono / WhatsApp', phone),
+                const Divider(),
+                _infoRow(Icons.badge_outlined, 'DNI / RUC', dni),
+                const Divider(),
+                _infoRow(Icons.verified_user_outlined, 'Verificación', 'Nivel 1 · Verificado'),
               ],
             ),
           ),
-          const SizedBox(height: 24),
-          ElevatedButton.icon(
-            onPressed: _logout,
-            icon: const Icon(Icons.logout, color: Colors.white),
-            label: const Text(
-              'Cerrar Sesión',
-              style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: Colors.white),
+          const SizedBox(height: 16),
+
+          // Seguridad: Face ID + Cambio de contraseña
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(18)),
+            child: Column(
+              children: [
+                if (_biometricAvailable) ...[
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    secondary: const Icon(Icons.face, color: azulOperia),
+                    title: const Text('Ingresar con Face ID', style: TextStyle(fontWeight: FontWeight.w700, color: azulOperia, fontSize: 15)),
+                    subtitle: const Text('Desbloqueo biométrico rápido', style: TextStyle(fontSize: 12, color: grisTexto)),
+                    activeColor: tealOperia,
+                    value: _faceIdEnabled,
+                    onChanged: _toggleFaceId,
+                  ),
+                  const Divider(height: 1),
+                ],
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.lock_reset, color: azulOperia),
+                  title: const Text('Cambiar mi contraseña', style: TextStyle(fontWeight: FontWeight.w700, color: azulOperia, fontSize: 15)),
+                  trailing: const Icon(Icons.chevron_right, color: grisTexto),
+                  onTap: _showChangePasswordDialog,
+                ),
+              ],
             ),
+          ),
+          const SizedBox(height: 22),
+
+          ElevatedButton.icon(
+            onPressed: _handleLogout,
+            icon: const Icon(Icons.logout, color: Colors.white),
+            label: const Text('Cerrar Sesión', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w800, fontSize: 15)),
             style: ElevatedButton.styleFrom(
-              backgroundColor: Colors.redAccent,
-              padding: const EdgeInsets.symmetric(vertical: 14),
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+              backgroundColor: const Color(0xFFEF4444),
+              elevation: 0,
+              padding: const EdgeInsets.symmetric(vertical: 15),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
             ),
           ),
         ],
@@ -313,81 +360,67 @@ class _AccountScreenState extends State<AccountScreen> {
     );
   }
 
-  Widget _buildInfoRow(IconData icon, String label, String value) {
-    return Row(
-      children: [
-        Icon(icon, color: azulOperia, size: 22),
-        const SizedBox(width: 14),
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(label, style: const TextStyle(color: grisTexto, fontSize: 12)),
-              const SizedBox(height: 2),
-              Text(
-                value,
-                style: const TextStyle(
-                  color: azulOperia,
-                  fontWeight: FontWeight.w600,
-                  fontSize: 14,
-                ),
-              ),
-            ],
+  Widget _infoRow(IconData icon, String title, String value) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      child: Row(
+        children: [
+          Icon(icon, color: azulOperia, size: 22),
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(title, style: const TextStyle(fontSize: 12, color: grisTexto)),
+                Text(value, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: azulOperia)),
+              ],
+            ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 
+  // ================= FORMULARIO LOGIN / REGISTRO + FACE ID =================
   Widget _buildAuthForm() {
     return SingleChildScrollView(
-      padding: const EdgeInsets.all(20.0),
+      padding: const EdgeInsets.all(20),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Container(
-            decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(12),
-            ),
+            decoration: BoxDecoration(color: const Color(0xFFE2E8F0), borderRadius: BorderRadius.circular(12)),
             child: Row(
               children: [
                 Expanded(
-                  child: InkWell(
+                  child: GestureDetector(
                     onTap: () => setState(() => _isLoginTab = true),
                     child: Container(
-                      padding: const EdgeInsets.symmetric(vertical: 14),
+                      padding: const EdgeInsets.symmetric(vertical: 12),
                       decoration: BoxDecoration(
                         color: _isLoginTab ? azulOperia : Colors.transparent,
                         borderRadius: BorderRadius.circular(12),
                       ),
                       child: Text(
-                        'Iniciar Sesión',
+                        'INICIAR SESIÓN',
                         textAlign: TextAlign.center,
-                        style: TextStyle(
-                          color: _isLoginTab ? Colors.white : grisTexto,
-                          fontWeight: FontWeight.bold,
-                        ),
+                        style: TextStyle(color: _isLoginTab ? Colors.white : grisTexto, fontWeight: FontWeight.w800, fontSize: 13),
                       ),
                     ),
                   ),
                 ),
                 Expanded(
-                  child: InkWell(
+                  child: GestureDetector(
                     onTap: () => setState(() => _isLoginTab = false),
                     child: Container(
-                      padding: const EdgeInsets.symmetric(vertical: 14),
+                      padding: const EdgeInsets.symmetric(vertical: 12),
                       decoration: BoxDecoration(
                         color: !_isLoginTab ? azulOperia : Colors.transparent,
                         borderRadius: BorderRadius.circular(12),
                       ),
                       child: Text(
-                        'Crear Cuenta',
+                        'REGISTRARSE',
                         textAlign: TextAlign.center,
-                        style: TextStyle(
-                          color: !_isLoginTab ? Colors.white : grisTexto,
-                          fontWeight: FontWeight.bold,
-                        ),
+                        style: TextStyle(color: !_isLoginTab ? Colors.white : grisTexto, fontWeight: FontWeight.w800, fontSize: 13),
                       ),
                     ),
                   ),
@@ -396,56 +429,111 @@ class _AccountScreenState extends State<AccountScreen> {
             ),
           ),
           const SizedBox(height: 20),
-          _isLoginTab ? _buildLoginFields() : _buildRegisterFields(),
-        ],
-      ),
-    );
-  }
 
-  Widget _buildLoginFields() {
-    return Container(
-      padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(16),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          TextField(
-            controller: _loginEmailCtrl,
-            keyboardType: TextInputType.emailAddress,
-            decoration: const InputDecoration(
-              labelText: 'Correo Electrónico',
-              prefixIcon: Icon(Icons.email_outlined, color: azulOperia),
-              border: OutlineInputBorder(),
-            ),
-          ),
-          const SizedBox(height: 16),
-          TextField(
-            controller: _loginPassCtrl,
-            obscureText: _obscurePassword,
-            decoration: InputDecoration(
-              labelText: 'Contraseña',
-              prefixIcon: const Icon(Icons.lock_outline, color: azulOperia),
-              suffixIcon: IconButton(
-                icon: Icon(_obscurePassword ? Icons.visibility_off : Icons.visibility),
-                onPressed: () => setState(() => _obscurePassword = !_obscurePassword),
+          Container(
+            padding: const EdgeInsets.all(22),
+            decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(16)),
+            child: Form(
+              key: _formKey,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (!_isLoginTab) ...[
+                    TextFormField(
+                      controller: _nameCtrl,
+                      decoration: _inputDeco('Nombre completo o Empresa', Icons.person_outline),
+                      validator: (v) => v!.trim().isEmpty ? 'Ingresa tu nombre' : null,
+                    ),
+                    const SizedBox(height: 14),
+                    TextFormField(
+                      controller: _phoneCtrl,
+                      keyboardType: TextInputType.phone,
+                      decoration: _inputDeco('WhatsApp / Teléfono', Icons.phone_outlined),
+                      validator: (v) => v!.trim().isEmpty ? 'Ingresa tu WhatsApp' : null,
+                    ),
+                    const SizedBox(height: 14),
+                    TextFormField(
+                      controller: _dniCtrl,
+                      keyboardType: TextInputType.number,
+                      decoration: _inputDeco('DNI o RUC (opcional)', Icons.badge_outlined),
+                    ),
+                    const SizedBox(height: 14),
+                    DropdownButtonFormField<String>(
+                      value: _selectedRole,
+                      decoration: _inputDeco('Tipo de Perfil', Icons.domain),
+                      items: const [
+                        DropdownMenuItem(value: 'broker', child: Text('Agente / Broker Inmobiliario')),
+                        DropdownMenuItem(value: 'empresa', child: Text('Empresa / Corporación')),
+                        DropdownMenuItem(value: 'persona', child: Text('Propietario Independiente')),
+                      ],
+                      onChanged: (val) => setState(() => _selectedRole = val ?? 'broker'),
+                    ),
+                    const SizedBox(height: 14),
+                  ],
+
+                  TextFormField(
+                    controller: _emailCtrl,
+                    keyboardType: TextInputType.emailAddress,
+                    decoration: _inputDeco('Correo Electrónico', Icons.email_outlined),
+                    validator: (v) => (v == null || !v.contains('@')) ? 'Ingresa un correo válido' : null,
+                  ),
+                  const SizedBox(height: 14),
+
+                  TextFormField(
+                    controller: _passCtrl,
+                    obscureText: _obscurePass,
+                    decoration: _inputDeco('Contraseña', Icons.lock_outline).copyWith(
+                      suffixIcon: IconButton(
+                        icon: Icon(_obscurePass ? Icons.visibility_off : Icons.visibility, color: grisTexto),
+                        onPressed: () => setState(() => _obscurePass = !_obscurePass),
+                      ),
+                    ),
+                    validator: (v) => (v == null || v.length < 6) ? 'Mínimo 6 caracteres' : null,
+                  ),
+
+                  if (_isLoginTab) ...[
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: TextButton(
+                        onPressed: _showRecoverPasswordDialog,
+                        child: const Text('¿Olvidaste tu contraseña?', style: TextStyle(color: tealOperia, fontWeight: FontWeight.w700, fontSize: 13)),
+                      ),
+                    ),
+                  ] else
+                    const SizedBox(height: 20),
+
+                  ElevatedButton(
+                    onPressed: _submitting ? null : _handleSubmit,
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: tealOperia,
+                      foregroundColor: Colors.white,
+                      padding: const EdgeInsets.symmetric(vertical: 15),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                    ),
+                    child: _submitting
+                        ? const SizedBox(height: 20, width: 20, child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2))
+                        : Text(
+                            _isLoginTab ? 'INGRESAR A OPERIA' : 'REGISTRARME EN OPERIA',
+                            style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 14),
+                          ),
+                  ),
+
+                  // Botón de Face ID en la pantalla de Login si ya está activado
+                  if (_isLoginTab && _biometricAvailable && _canLoginWithFaceId) ...[
+                    const SizedBox(height: 14),
+                    OutlinedButton.icon(
+                      onPressed: _submitting ? null : _handleFaceIdLogin,
+                      icon: const Icon(Icons.face, color: azulOperia),
+                      label: const Text('INGRESAR CON FACE ID', style: TextStyle(fontWeight: FontWeight.w800, color: azulOperia)),
+                      style: OutlinedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(vertical: 14),
+                        side: const BorderSide(color: azulOperia, width: 1.5),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                      ),
+                    ),
+                  ],
+                ],
               ),
-              border: const OutlineInputBorder(),
-            ),
-          ),
-          const SizedBox(height: 20),
-          ElevatedButton(
-            onPressed: _executeLogin,
-            style: ElevatedButton.styleFrom(
-              backgroundColor: azulOperia,
-              padding: const EdgeInsets.symmetric(vertical: 15),
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-            ),
-            child: const Text(
-              'Ingresar a Operia',
-              style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Colors.white),
             ),
           ),
         ],
@@ -453,94 +541,12 @@ class _AccountScreenState extends State<AccountScreen> {
     );
   }
 
-  Widget _buildRegisterFields() {
-    return Container(
-      padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(16),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          TextField(
-            controller: _regNameCtrl,
-            decoration: const InputDecoration(
-              labelText: 'Nombre Completo o Empresa',
-              prefixIcon: Icon(Icons.person_outline, color: azulOperia),
-              border: OutlineInputBorder(),
-            ),
-          ),
-          const SizedBox(height: 14),
-          TextField(
-            controller: _regEmailCtrl,
-            keyboardType: TextInputType.emailAddress,
-            decoration: const InputDecoration(
-              labelText: 'Correo Electrónico',
-              prefixIcon: Icon(Icons.email_outlined, color: azulOperia),
-              border: OutlineInputBorder(),
-            ),
-          ),
-          const SizedBox(height: 14),
-          TextField(
-            controller: _regPhoneCtrl,
-            keyboardType: TextInputType.phone,
-            decoration: const InputDecoration(
-              labelText: 'WhatsApp / Teléfono',
-              prefixIcon: Icon(Icons.phone_outlined, color: azulOperia),
-              border: OutlineInputBorder(),
-            ),
-          ),
-          const SizedBox(height: 14),
-          TextField(
-            controller: _regDniCtrl,
-            keyboardType: TextInputType.number,
-            decoration: const InputDecoration(
-              labelText: 'DNI o RUC',
-              prefixIcon: Icon(Icons.badge_outlined, color: azulOperia),
-              border: OutlineInputBorder(),
-            ),
-          ),
-          const SizedBox(height: 14),
-          DropdownButtonFormField<String>(
-            value: _regRole,
-            decoration: const InputDecoration(
-              labelText: 'Tipo de Perfil',
-              prefixIcon: Icon(Icons.domain, color: azulOperia),
-              border: OutlineInputBorder(),
-            ),
-            items: const [
-              DropdownMenuItem(value: 'broker', child: Text('Agente / Broker Inmobiliario')),
-              DropdownMenuItem(value: 'empresa', child: Text('Empresa / Corporación')),
-              DropdownMenuItem(value: 'persona', child: Text('Propietario Independiente')),
-            ],
-            onChanged: (val) => setState(() => _regRole = val ?? 'broker'),
-          ),
-          const SizedBox(height: 14),
-          TextField(
-            controller: _regPassCtrl,
-            obscureText: _obscurePassword,
-            decoration: const InputDecoration(
-              labelText: 'Crear Contraseña',
-              prefixIcon: Icon(Icons.lock_outline, color: azulOperia),
-              border: OutlineInputBorder(),
-            ),
-          ),
-          const SizedBox(height: 20),
-          ElevatedButton(
-            onPressed: _executeRegister,
-            style: ElevatedButton.styleFrom(
-              backgroundColor: tealOperia,
-              padding: const EdgeInsets.symmetric(vertical: 15),
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-            ),
-            child: const Text(
-              'Registrarme en Operia',
-              style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Colors.white),
-            ),
-          ),
-        ],
-      ),
+  InputDecoration _inputDeco(String label, IconData icon) {
+    return InputDecoration(
+      labelText: label,
+      prefixIcon: Icon(icon, color: azulOperia),
+      border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
     );
   }
 }
