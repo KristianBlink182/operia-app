@@ -1,10 +1,14 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
+import 'package:image_picker/image_picker.dart';
+import 'package:local_auth/local_auth.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'screens/account_screen.dart';
+import 'services/auth_service.dart';
 
 void main() {
   runApp(const OperiaApp());
@@ -16,6 +20,9 @@ const Color kOperiaTeal = Color(0xFF0F9D8E);
 const Color kOperiaTealLight = Color(0xFFE6F6F4);
 const Color kOperiaBg = Color(0xFFF1F5F9);
 const Color kOperiaGray = Color(0xFF6B7280);
+
+// Caché en memoria para imágenes Base64 (evita decodificar en cada scroll)
+final Map<String, Uint8List> _base64ImageCache = {};
 
 class OperiaApp extends StatelessWidget {
   const OperiaApp({super.key});
@@ -40,29 +47,173 @@ class OperiaApp extends StatelessWidget {
           centerTitle: true,
         ),
       ),
-      home: const MainShell(),
+      home: const BiometricGate(child: MainShell()),
     );
   }
 }
 
 // ============================================================================
-// UTILIDADES GLOBALES: SESIÓN, IMÁGENES (BASE64 / URL / RELATIVAS) Y WHATSAPP
+// PANTALLA DE BLOQUEO AUTOMÁTICO CON FACE ID AL ABRIR EL APP (ESTILO BANCA)
 // ============================================================================
 
-Future<Map<String, dynamic>?> getSavedUserSession() async {
-  final prefs = await SharedPreferences.getInstance();
-  final raw = prefs.getString('user_data') ?? prefs.getString('user');
-  if (raw != null && raw.isNotEmpty) {
-    try {
-      final decoded = json.decode(raw);
-      if (decoded is Map<String, dynamic>) return decoded;
-    } catch (_) {}
-  }
-  if (prefs.getBool('is_logged_in') == true) {
-    return {'logged': true};
-  }
-  return null;
+class BiometricGate extends StatefulWidget {
+  final Widget child;
+  const BiometricGate({super.key, required this.child});
+
+  @override
+  State<BiometricGate> createState() => _BiometricGateState();
 }
+
+class _BiometricGateState extends State<BiometricGate> {
+  final LocalAuthentication _localAuth = LocalAuthentication();
+  bool _checking = true;
+  bool _locked = false;
+  String _statusText = 'Verificando seguridad...';
+
+  @override
+  void initState() {
+    super.initState();
+    _checkBiometricLock();
+  }
+
+  Future<void> _checkBiometricLock() async {
+    try {
+      final user = await AuthService.getCurrentUser();
+      final faceEnabled = await AuthService.isFaceIdEnabled();
+
+      if (user != null && faceEnabled) {
+        if (mounted) {
+          setState(() {
+            _checking = false;
+            _locked = true;
+            _statusText = 'Escanea tu rostro para desbloquear OPERIA';
+          });
+        }
+        await _authenticateNow();
+      } else {
+        if (mounted) {
+          setState(() {
+            _checking = false;
+            _locked = false;
+          });
+        }
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _checking = false;
+          _locked = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _authenticateNow() async {
+    try {
+      final ok = await _localAuth.authenticate(
+        localizedReason: 'Usa Face ID para acceder a tu cuenta corporativa de OPERIA',
+        options: const AuthenticationOptions(
+          biometricOnly: false,
+          stickyAuth: true,
+        ),
+      );
+      if (ok && mounted) {
+        setState(() => _locked = false);
+      } else if (mounted) {
+        setState(() => _statusText = 'Autenticación requerida para continuar');
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _statusText = 'Toca el botón para intentar nuevamente con Face ID');
+      }
+    }
+  }
+
+  Future<void> _exitToGuest() async {
+    await AuthService.logout();
+    if (mounted) {
+      setState(() => _locked = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_checking) {
+      return const Scaffold(
+        backgroundColor: kOperiaDark,
+        body: Center(child: CircularProgressIndicator(color: kOperiaTeal)),
+      );
+    }
+
+    if (!_locked) return widget.child;
+
+    return Scaffold(
+      backgroundColor: kOperiaDark,
+      body: SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.all(28),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Center(
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(14),
+                  child: Image.network(
+                    'https://operia.pe/img/logo.jpg',
+                    height: 64,
+                    errorBuilder: (_, __, ___) => const Text(
+                      'OPERIA',
+                      style: TextStyle(color: Colors.white, fontSize: 30, fontWeight: FontWeight.w900),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 36),
+              const Icon(Icons.face, size: 72, color: kOperiaTeal),
+              const SizedBox(height: 18),
+              const Text(
+                'SESIÓN PROTEGIDA',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.w900, letterSpacing: 1.2),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                _statusText,
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 14),
+              ),
+              const SizedBox(height: 32),
+              ElevatedButton.icon(
+                onPressed: _authenticateNow,
+                icon: const Icon(Icons.face),
+                label: const Text('DESBLOQUEAR CON FACE ID', style: TextStyle(fontWeight: FontWeight.w800)),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: kOperiaTeal,
+                  foregroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(vertical: 16),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                ),
+              ),
+              const SizedBox(height: 14),
+              TextButton(
+                onPressed: _exitToGuest,
+                child: const Text(
+                  'Cerrar sesión e ingresar con correo y clave',
+                  style: TextStyle(color: Color(0xFFCBD5E1), fontSize: 13),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ============================================================================
+// UTILIDADES GLOBALES: IMÁGENES CON CACHÉ, WHATSAPP Y MAPAS
+// ============================================================================
 
 String extractBestPhoto(Map<String, dynamic> item) {
   final candidates = [
@@ -78,7 +229,6 @@ String extractBestPhoto(Map<String, dynamic> item) {
     }
   }
 
-  // Intentar extraer la primera imagen del campo 'images' (JSON o lista)
   final imgs = item['images'];
   if (imgs is List && imgs.isNotEmpty) {
     return imgs.first.toString().trim();
@@ -94,7 +244,7 @@ String extractBestPhoto(Map<String, dynamic> item) {
   return '';
 }
 
-Widget buildSmartPropertyImage(String rawPhoto, {double height = 190}) {
+Widget buildSmartPropertyImage(String rawPhoto, {double height = 190, String? cacheKey}) {
   final photo = rawPhoto.trim();
 
   Widget fallback() => Container(
@@ -116,18 +266,26 @@ Widget buildSmartPropertyImage(String rawPhoto, {double height = 190}) {
 
   if (photo.isEmpty) return fallback();
 
-  // Caso 1: Imagen guardada en MySQL como Base64 (data:image/jpeg;base64,...)
+  // Caso 1: Base64 con caché en RAM (60fps sin trabarse)
   if (photo.startsWith('data:image')) {
     try {
-      final parts = photo.split(',');
-      if (parts.length > 1) {
-        final cleanBase64 = parts.last.replaceAll(RegExp(r'\s+'), '');
-        final Uint8List bytes = base64Decode(cleanBase64);
+      final key = cacheKey ?? '${photo.length}_${photo.substring(0, 40)}';
+      Uint8List? bytes = _base64ImageCache[key];
+      if (bytes == null) {
+        final parts = photo.split(',');
+        if (parts.length > 1) {
+          final cleanBase64 = parts.last.replaceAll(RegExp(r'\s+'), '');
+          bytes = base64Decode(cleanBase64);
+          _base64ImageCache[key] = bytes;
+        }
+      }
+      if (bytes != null) {
         return Image.memory(
           bytes,
           height: height,
           width: double.infinity,
           fit: BoxFit.cover,
+          gaplessPlayback: true,
           errorBuilder: (_, __, ___) => fallback(),
         );
       }
@@ -136,7 +294,7 @@ Widget buildSmartPropertyImage(String rawPhoto, {double height = 190}) {
     }
   }
 
-  // Caso 2: URL completa o ruta relativa del servidor operia.pe
+  // Caso 2: URL externa o ruta relativa de operia.pe
   String finalUrl = photo;
   if (!photo.startsWith('http')) {
     final cleaned = photo.startsWith('/') ? photo.substring(1) : photo;
@@ -169,17 +327,34 @@ Future<void> openWhatsApp(BuildContext context, String rawPhone, String message)
   final uri = Uri.parse('https://wa.me/$digits?text=${Uri.encodeComponent(message)}');
   if (await canLaunchUrl(uri)) {
     await launchUrl(uri, mode: LaunchMode.externalApplication);
-  } else {
-    if (context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('No se pudo abrir WhatsApp en este dispositivo.')),
-      );
-    }
+  } else if (context.mounted) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('No se pudo abrir WhatsApp en este dispositivo.')),
+    );
+  }
+}
+
+Future<void> openMapsNavigation(BuildContext context, Map<String, dynamic> item) async {
+  final lat = item['latitude'] ?? item['lat'];
+  final lng = item['longitude'] ?? item['lng'];
+  final district = (item['district'] ?? 'Lima').toString();
+
+  final query = (lat != null && lng != null && lat.toString().isNotEmpty && lat.toString() != '0')
+      ? '$lat,$lng'
+      : '$district, Lima, Peru';
+
+  final uri = Uri.parse('https://www.google.com/maps/search/?api=1&query=${Uri.encodeComponent(query)}');
+  if (await canLaunchUrl(uri)) {
+    await launchUrl(uri, mode: LaunchMode.externalApplication);
+  } else if (context.mounted) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('No se pudo abrir Mapas.')),
+    );
   }
 }
 
 // ============================================================================
-// CONTENEDOR PRINCIPAL CON BARRA INFERIOR DE 4 PESTAÑAS + BOTÓN "+ PUBLICAR"
+// CONTENEDOR PRINCIPAL (4 PESTAÑAS + SINCRONIZACIÓN DE SESIÓN EN VIVO)
 // ============================================================================
 
 class MainShell extends StatefulWidget {
@@ -191,13 +366,18 @@ class MainShell extends StatefulWidget {
 
 class _MainShellState extends State<MainShell> {
   int _currentIndex = 0;
+  int _authVersion = 0;
+
+  void _refreshAuthEverywhere() {
+    setState(() => _authVersion++);
+  }
 
   void _goToAccountTab() {
     setState(() => _currentIndex = 3);
   }
 
   void _openPublishSheet() async {
-    final user = await getSavedUserSession();
+    final user = await AuthService.getCurrentUser();
     if (!mounted) return;
 
     if (user == null) {
@@ -224,17 +404,15 @@ class _MainShellState extends State<MainShell> {
 
   @override
   Widget build(BuildContext context) {
-    final List<Widget> pages = [
-      ExploreScreen(onRequestLogin: _goToAccountTab),
-      BuscoScreen(onRequestLogin: _goToAccountTab),
-      const PropAIScreen(),
-      AccountScreen(onSessionChanged: () => setState(() {})),
-    ];
-
     return Scaffold(
       body: IndexedStack(
         index: _currentIndex,
-        children: pages,
+        children: [
+          ExploreScreen(authVersion: _authVersion, onRequestLogin: _goToAccountTab),
+          BuscoScreen(onRequestLogin: _goToAccountTab),
+          const PropAIScreen(),
+          AccountScreen(onSessionChanged: _refreshAuthEverywhere),
+        ],
       ),
       floatingActionButton: _currentIndex == 3
           ? null
@@ -247,7 +425,10 @@ class _MainShellState extends State<MainShell> {
             ),
       bottomNavigationBar: BottomNavigationBar(
         currentIndex: _currentIndex,
-        onTap: (idx) => setState(() => _currentIndex = idx),
+        onTap: (idx) {
+          setState(() => _currentIndex = idx);
+          if (idx == 0) _refreshAuthEverywhere();
+        },
         type: BottomNavigationBarType.fixed,
         backgroundColor: Colors.white,
         selectedItemColor: kOperiaTeal,
@@ -266,12 +447,13 @@ class _MainShellState extends State<MainShell> {
 }
 
 // ============================================================================
-// PESTAÑA 1: EXPLORAR (INVENTARIO REAL + FILTROS + FOTOS + PAYWALL + DETALLE)
+// PESTAÑA 1: EXPLORAR (BUSCADOR + FILTROS + FAVORITOS + TIMEOUT + DETALLE)
 // ============================================================================
 
 class ExploreScreen extends StatefulWidget {
+  final int authVersion;
   final VoidCallback onRequestLogin;
-  const ExploreScreen({super.key, required this.onRequestLogin});
+  const ExploreScreen({super.key, required this.authVersion, required this.onRequestLogin});
 
   @override
   State<ExploreScreen> createState() => _ExploreScreenState();
@@ -279,9 +461,14 @@ class ExploreScreen extends StatefulWidget {
 
 class _ExploreScreenState extends State<ExploreScreen> {
   List<dynamic> _properties = [];
+  Set<String> _favoriteIds = {};
   bool _isLoading = true;
+  String? _errorMsg;
   bool _isLoggedIn = false;
+
   String _selectedDistrict = 'Todos';
+  String _selectedOp = 'all'; // all, rent, sale, fav
+  final _searchCtrl = TextEditingController();
 
   final List<String> _poles = [
     'Todos',
@@ -299,24 +486,56 @@ class _ExploreScreenState extends State<ExploreScreen> {
     _loadAll();
   }
 
+  @override
+  void didUpdateWidget(covariant ExploreScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.authVersion != widget.authVersion) {
+      _refreshSessionOnly();
+    }
+  }
+
+  Future<void> _refreshSessionOnly() async {
+    final user = await AuthService.getCurrentUser();
+    if (mounted) {
+      setState(() => _isLoggedIn = user != null);
+    }
+  }
+
   Future<void> _loadAll() async {
-    setState(() => _isLoading = true);
-    final user = await getSavedUserSession();
+    if (mounted) {
+      setState(() {
+        _isLoading = true;
+        _errorMsg = null;
+      });
+    }
+
+    final user = await AuthService.getCurrentUser();
+    final prefs = await SharedPreferences.getInstance();
+    final savedFavs = prefs.getStringList('operia_favorites') ?? [];
     _isLoggedIn = user != null;
+    _favoriteIds = savedFavs.toSet();
 
     try {
-      final response = await http.get(
-        Uri.parse('https://operia.pe/api.php?t=${DateTime.now().millisecondsSinceEpoch}'),
-      );
+      final response = await http
+          .get(Uri.parse('https://operia.pe/api.php?t=${DateTime.now().millisecondsSinceEpoch}'))
+          .timeout(const Duration(seconds: 22));
+
       if (response.statusCode == 200) {
         final decoded = json.decode(response.body);
         if (decoded is Map && decoded['success'] == true && decoded['data'] is List) {
           _properties = decoded['data'];
         } else if (decoded is List) {
           _properties = decoded;
+        } else {
+          _errorMsg = 'No se recibieron activos válidos del servidor.';
         }
+      } else {
+        _errorMsg = 'Servidor respondió código ${response.statusCode}.';
       }
+    } on TimeoutException {
+      _errorMsg = 'La conexión demoró demasiado. Revisa tu señal e intenta nuevamente.';
     } catch (e) {
+      _errorMsg = 'No se pudo conectar con operia.pe. Toca Reintentar.';
       debugPrint('Error cargando propiedades: $e');
     }
 
@@ -325,13 +544,41 @@ class _ExploreScreenState extends State<ExploreScreen> {
     }
   }
 
+  Future<void> _toggleFavorite(String id) async {
+    final prefs = await SharedPreferences.getInstance();
+    setState(() {
+      if (_favoriteIds.contains(id)) {
+        _favoriteIds.remove(id);
+      } else {
+        _favoriteIds.add(id);
+      }
+    });
+    await prefs.setStringList('operia_favorites', _favoriteIds.toList());
+  }
+
   List<dynamic> get _filteredProperties {
-    if (_selectedDistrict == 'Todos') return _properties;
-    final target = _selectedDistrict.toLowerCase();
+    final q = _searchCtrl.text.trim().toLowerCase();
     return _properties.where((item) {
+      final id = (item['id'] ?? '').toString();
+      final op = (item['listing_type'] ?? '').toString().toLowerCase();
       final d = (item['district'] ?? '').toString().toLowerCase();
       final t = (item['title'] ?? '').toString().toLowerCase();
-      return d.contains(target) || t.contains(target);
+      final z = (item['zoning'] ?? '').toString().toLowerCase();
+
+      if (_selectedOp == 'rent' && op != 'rent') return false;
+      if (_selectedOp == 'sale' && op != 'sale') return false;
+      if (_selectedOp == 'fav' && !_favoriteIds.contains(id)) return false;
+
+      if (_selectedDistrict != 'Todos') {
+        final target = _selectedDistrict.toLowerCase();
+        if (!d.contains(target) && !t.contains(target)) return false;
+      }
+
+      if (q.isNotEmpty) {
+        if (!t.contains(q) && !d.contains(q) && !z.contains(q)) return false;
+      }
+
+      return true;
     }).toList();
   }
 
@@ -358,13 +605,60 @@ class _ExploreScreenState extends State<ExploreScreen> {
       ),
       body: Column(
         children: [
-          // Filtros rápidos por polos industriales
+          // Buscador + filtros de operación
           Container(
             color: Colors.white,
-            height: 52,
+            padding: const EdgeInsets.fromLTRB(16, 6, 16, 8),
+            child: Column(
+              children: [
+                TextField(
+                  controller: _searchCtrl,
+                  onChanged: (_) => setState(() {}),
+                  decoration: InputDecoration(
+                    hintText: 'Buscar almacén, distrito, zonificación...',
+                    hintStyle: const TextStyle(fontSize: 13, color: kOperiaGray),
+                    prefixIcon: const Icon(Icons.search, color: kOperiaBlue, size: 20),
+                    suffixIcon: _searchCtrl.text.isNotEmpty
+                        ? IconButton(
+                            icon: const Icon(Icons.clear, size: 18),
+                            onPressed: () {
+                              _searchCtrl.clear();
+                              setState(() {});
+                            },
+                          )
+                        : null,
+                    filled: true,
+                    fillColor: kOperiaBg,
+                    contentPadding: const EdgeInsets.symmetric(vertical: 0, horizontal: 14),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(10),
+                      borderSide: BorderSide.none,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    _opTab('Todos', 'all'),
+                    const SizedBox(width: 6),
+                    _opTab('Alquiler', 'rent'),
+                    const SizedBox(width: 6),
+                    _opTab('Venta', 'sale'),
+                    const SizedBox(width: 6),
+                    _opTab('Favoritos (${_favoriteIds.length})', 'fav'),
+                  ],
+                ),
+              ],
+            ),
+          ),
+
+          // Polos industriales
+          Container(
+            color: Colors.white,
+            height: 46,
             child: ListView.separated(
               scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 5),
               itemCount: _poles.length,
               separatorBuilder: (_, __) => const SizedBox(width: 8),
               itemBuilder: (context, index) {
@@ -386,33 +680,63 @@ class _ExploreScreenState extends State<ExploreScreen> {
             ),
           ),
 
-          // Lista de inmuebles
+          // Contenido principal
           Expanded(
             child: RefreshIndicator(
               onRefresh: _loadAll,
               color: kOperiaTeal,
               child: _isLoading
-                  ? const Center(child: CircularProgressIndicator(color: kOperiaTeal))
-                  : list.isEmpty
-                      ? ListView(
-                          children: const [
-                            SizedBox(height: 120),
-                            Center(
-                              child: Text(
-                                'No hay activos publicados en esta zona.',
-                                style: TextStyle(color: kOperiaGray, fontSize: 15),
-                              ),
+                  ? const Center(
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          CircularProgressIndicator(color: kOperiaTeal),
+                          SizedBox(height: 12),
+                          Text('Cargando activos B2B...', style: TextStyle(color: kOperiaGray, fontSize: 13)),
+                        ],
+                      ),
+                    )
+                  : _errorMsg != null
+                      ? Center(
+                          child: Padding(
+                            padding: const EdgeInsets.all(28),
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                const Icon(Icons.wifi_off, size: 48, color: kOperiaGray),
+                                const SizedBox(height: 12),
+                                Text(_errorMsg!, textAlign: TextAlign.center, style: const TextStyle(color: kOperiaBlue, fontWeight: FontWeight.w700)),
+                                const SizedBox(height: 16),
+                                ElevatedButton.icon(
+                                  onPressed: _loadAll,
+                                  icon: const Icon(Icons.refresh),
+                                  label: const Text('REINTENTAR'),
+                                  style: ElevatedButton.styleFrom(backgroundColor: kOperiaTeal, foregroundColor: Colors.white),
+                                ),
+                              ],
                             ),
-                          ],
+                          ),
                         )
-                      : ListView.builder(
-                          padding: const EdgeInsets.fromLTRB(16, 12, 16, 90),
-                          itemCount: list.length,
-                          itemBuilder: (context, index) {
-                            final item = Map<String, dynamic>.from(list[index]);
-                            return _buildPropertyCard(item);
-                          },
-                        ),
+                      : list.isEmpty
+                          ? ListView(
+                              children: const [
+                                SizedBox(height: 100),
+                                Center(
+                                  child: Text(
+                                    'No se encontraron activos con estos filtros.',
+                                    style: TextStyle(color: kOperiaGray, fontSize: 14),
+                                  ),
+                                ),
+                              ],
+                            )
+                          : ListView.builder(
+                              padding: const EdgeInsets.fromLTRB(16, 12, 16, 95),
+                              itemCount: list.length,
+                              itemBuilder: (context, index) {
+                                final item = Map<String, dynamic>.from(list[index]);
+                                return _buildPropertyCard(item);
+                              },
+                            ),
             ),
           ),
         ],
@@ -420,7 +744,36 @@ class _ExploreScreenState extends State<ExploreScreen> {
     );
   }
 
+  Widget _opTab(String label, String key) {
+    final active = _selectedOp == key;
+    return Expanded(
+      child: GestureDetector(
+        onTap: () => setState(() => _selectedOp = key),
+        child: Container(
+          padding: const EdgeInsets.symmetric(vertical: 7),
+          decoration: BoxDecoration(
+            color: active ? kOperiaTeal : kOperiaBg,
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: Text(
+            label,
+            textAlign: TextAlign.center,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w800,
+              color: active ? Colors.white : kOperiaBlue,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildPropertyCard(Map<String, dynamic> item) {
+    final id = (item['id'] ?? '').toString();
+    final isFav = _favoriteIds.contains(id);
     final isRent = (item['listing_type'] ?? '').toString().toLowerCase() == 'rent';
     final price = double.tryParse((item['price_usd'] ?? '0').toString()) ?? 0;
     final photo = extractBestPhoto(item);
@@ -453,10 +806,9 @@ class _ExploreScreenState extends State<ExploreScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            // Foto real decodificada (Base64 o URL)
             Stack(
               children: [
-                buildSmartPropertyImage(photo, height: 190),
+                buildSmartPropertyImage(photo, height: 190, cacheKey: 'prop_$id'),
                 Positioned(
                   top: 12,
                   left: 12,
@@ -468,11 +820,24 @@ class _ExploreScreenState extends State<ExploreScreen> {
                     ),
                     child: Text(
                       isRent ? 'ALQUILER' : 'VENTA',
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontWeight: FontWeight.w800,
-                        fontSize: 11,
+                      style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w800, fontSize: 11),
+                    ),
+                  ),
+                ),
+                Positioned(
+                  top: 8,
+                  right: 8,
+                  child: CircleAvatar(
+                    backgroundColor: Colors.white.withOpacity(0.92),
+                    radius: 18,
+                    child: IconButton(
+                      padding: EdgeInsets.zero,
+                      icon: Icon(
+                        isFav ? Icons.favorite : Icons.favorite_border,
+                        color: isFav ? Colors.redAccent : kOperiaBlue,
+                        size: 20,
                       ),
+                      onPressed: () => _toggleFavorite(id),
                     ),
                   ),
                 ),
@@ -484,7 +849,6 @@ class _ExploreScreenState extends State<ExploreScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  // Distrito + Precio (con candado si no hay sesión)
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
@@ -494,43 +858,25 @@ class _ExploreScreenState extends State<ExploreScreen> {
                           const SizedBox(width: 4),
                           Text(
                             (item['district'] ?? 'Lima').toString(),
-                            style: const TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w700,
-                              color: kOperiaGray,
-                            ),
+                            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: kOperiaGray),
                           ),
                         ],
                       ),
                       _isLoggedIn
                           ? Text(
                               '\$ ${price.toStringAsFixed(0)} USD${isRent ? '/mes' : ''}',
-                              style: const TextStyle(
-                                fontSize: 16,
-                                fontWeight: FontWeight.w900,
-                                color: kOperiaBlue,
-                              ),
+                              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w900, color: kOperiaBlue),
                             )
                           : GestureDetector(
                               onTap: widget.onRequestLogin,
                               child: Container(
                                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                                decoration: BoxDecoration(
-                                  color: kOperiaTealLight,
-                                  borderRadius: BorderRadius.circular(6),
-                                ),
+                                decoration: BoxDecoration(color: kOperiaTealLight, borderRadius: BorderRadius.circular(6)),
                                 child: const Row(
                                   children: [
                                     Icon(Icons.lock_outline, size: 13, color: kOperiaBlue),
                                     SizedBox(width: 4),
-                                    Text(
-                                      'Inicia sesión para ver precio',
-                                      style: TextStyle(
-                                        fontSize: 11,
-                                        fontWeight: FontWeight.w800,
-                                        color: kOperiaBlue,
-                                      ),
-                                    ),
+                                    Text('Inicia sesión para ver precio', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: kOperiaBlue)),
                                   ],
                                 ),
                               ),
@@ -538,21 +884,13 @@ class _ExploreScreenState extends State<ExploreScreen> {
                     ],
                   ),
                   const SizedBox(height: 8),
-
-                  // Título del inmueble
                   Text(
                     (item['title'] ?? 'Activo Industrial B2B').toString(),
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.w800,
-                      color: kOperiaBlue,
-                    ),
+                    style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: kOperiaBlue),
                   ),
                   const SizedBox(height: 10),
-
-                  // Datos técnicos bien espaciados sin encimarse
                   Wrap(
                     spacing: 8,
                     runSpacing: 6,
@@ -574,20 +912,14 @@ class _ExploreScreenState extends State<ExploreScreen> {
   Widget _specPill(String text, Color textColor) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-      decoration: BoxDecoration(
-        color: kOperiaBg,
-        borderRadius: BorderRadius.circular(6),
-      ),
-      child: Text(
-        text,
-        style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: textColor),
-      ),
+      decoration: BoxDecoration(color: kOperiaBg, borderRadius: BorderRadius.circular(6)),
+      child: Text(text, style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: textColor)),
     );
   }
 }
 
 // ============================================================================
-// FICHA TÉCNICA NATIVA DE LA PROPIEDAD + BOTÓN DIRECTO WHATSAPP
+// FICHA TÉCNICA NATIVA + CÓMO LLEGAR (MAPS) + COMPARTIR + WHATSAPP
 // ============================================================================
 
 class PropertyDetailScreen extends StatelessWidget {
@@ -604,24 +936,38 @@ class PropertyDetailScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final id = (item['id'] ?? '').toString();
     final isRent = (item['listing_type'] ?? '').toString().toLowerCase() == 'rent';
     final price = double.tryParse((item['price_usd'] ?? '0').toString()) ?? 0;
     final photo = extractBestPhoto(item);
     final title = (item['title'] ?? 'Activo Industrial OPERIA').toString();
     final district = (item['district'] ?? 'Lima').toString();
-    final desc = (item['description'] ?? 'Activo verificado disponible para operación industrial o comercial.').toString();
+    final desc = (item['description_es'] ?? item['description'] ?? 'Activo verificado disponible para operación industrial o comercial.').toString();
     final phone = (item['phone'] ?? item['contact_phone'] ?? item['owner_phone'] ?? '51973703298').toString();
 
     return Scaffold(
       appBar: AppBar(
         title: const Text('FICHA TÉCNICA B2B', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
+        actions: [
+          IconButton(
+            tooltip: 'Compartir por WhatsApp',
+            icon: const Icon(Icons.share_outlined, color: kOperiaBlue),
+            onPressed: () {
+              final shareMsg = 'Mira este activo B2B en OPERIA:\n'
+                  '$title\n'
+                  'Distrito: $district | Área: ${item['total_area_m2'] ?? '-'} m²\n'
+                  'Ver ficha oficial: https://operia.pe/property.html?id=$id';
+              openWhatsApp(context, '', shareMsg);
+            },
+          ),
+        ],
       ),
       body: SingleChildScrollView(
-        padding: const EdgeInsets.only(bottom: 100),
+        padding: const EdgeInsets.only(bottom: 110),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            buildSmartPropertyImage(photo, height: 250),
+            buildSmartPropertyImage(photo, height: 250, cacheKey: 'prop_$id'),
 
             Padding(
               padding: const EdgeInsets.all(18),
@@ -642,21 +988,14 @@ class PropertyDetailScreen extends StatelessWidget {
                           style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w800, fontSize: 11),
                         ),
                       ),
-                      Text(
-                        district.toUpperCase(),
-                        style: const TextStyle(color: kOperiaGray, fontWeight: FontWeight.w700, fontSize: 12),
-                      ),
+                      Text(district.toUpperCase(), style: const TextStyle(color: kOperiaGray, fontWeight: FontWeight.w700, fontSize: 12)),
                     ],
                   ),
                   const SizedBox(height: 12),
 
-                  Text(
-                    title,
-                    style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w900, color: kOperiaBlue),
-                  ),
+                  Text(title, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w900, color: kOperiaBlue)),
                   const SizedBox(height: 14),
 
-                  // Precio o Candado
                   Container(
                     width: double.infinity,
                     padding: const EdgeInsets.all(14),
@@ -683,17 +1022,30 @@ class PropertyDetailScreen extends StatelessWidget {
                               children: [
                                 Icon(Icons.lock, color: kOperiaBlue, size: 18),
                                 SizedBox(width: 8),
-                                Text(
-                                  'Inicia sesión para desbloquear precio y contacto',
-                                  style: TextStyle(color: kOperiaBlue, fontWeight: FontWeight.w800, fontSize: 13),
-                                ),
+                                Text('Inicia sesión para desbloquear precio y contacto', style: TextStyle(color: kOperiaBlue, fontWeight: FontWeight.w800, fontSize: 13)),
                               ],
                             ),
                           ),
                   ),
+                  const SizedBox(height: 14),
+
+                  // Botón Cómo Llegar (Google Maps / Waze)
+                  SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton.icon(
+                      onPressed: () => openMapsNavigation(context, item),
+                      icon: const Icon(Icons.directions_outlined, color: kOperiaBlue),
+                      label: const Text('VER UBICACIÓN / CÓMO LLEGAR (MAPAS)', style: TextStyle(fontWeight: FontWeight.w800, color: kOperiaBlue, fontSize: 12)),
+                      style: OutlinedButton.styleFrom(
+                        backgroundColor: Colors.white,
+                        padding: const EdgeInsets.symmetric(vertical: 13),
+                        side: const BorderSide(color: kOperiaBlue),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                      ),
+                    ),
+                  ),
                   const SizedBox(height: 18),
 
-                  // Cuadro técnico
                   const Text('ESPECIFICACIONES TÉCNICAS', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: kOperiaGray, letterSpacing: 0.8)),
                   const SizedBox(height: 10),
                   GridView.count(
@@ -712,20 +1064,13 @@ class PropertyDetailScreen extends StatelessWidget {
                   ),
                   const SizedBox(height: 20),
 
-                  // Memoria descriptiva
                   const Text('MEMORIA DESCRIPTIVA', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: kOperiaGray, letterSpacing: 0.8)),
                   const SizedBox(height: 8),
                   Container(
                     width: double.infinity,
                     padding: const EdgeInsets.all(16),
-                    decoration: BoxDecoration(
-                      color: Colors.white,
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: Text(
-                      desc,
-                      style: const TextStyle(fontSize: 14, color: Color(0xFF334155), height: 1.5),
-                    ),
+                    decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(12)),
+                    child: Text(desc, style: const TextStyle(fontSize: 14, color: Color(0xFF334155), height: 1.5)),
                   ),
                 ],
               ),
@@ -784,12 +1129,7 @@ class PropertyDetailScreen extends StatelessWidget {
         children: [
           Text(label, style: const TextStyle(fontSize: 11, color: kOperiaGray, fontWeight: FontWeight.w600)),
           const SizedBox(height: 2),
-          Text(
-            value,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w800, color: kOperiaBlue),
-          ),
+          Text(value, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w800, color: kOperiaBlue)),
         ],
       ),
     );
@@ -797,7 +1137,7 @@ class PropertyDetailScreen extends StatelessWidget {
 }
 
 // ============================================================================
-// PESTAÑA 2: MÓDULO BUSCO 50/50 CONECTADO A MYSQL
+// PESTAÑA 2: MÓDULO BUSCO 50/50
 // ============================================================================
 
 class BuscoScreen extends StatefulWidget {
@@ -821,9 +1161,9 @@ class _BuscoScreenState extends State<BuscoScreen> {
   Future<void> _fetchRequirements() async {
     setState(() => _loading = true);
     try {
-      final res = await http.get(
-        Uri.parse('https://operia.pe/api.php?action=get_requirements&t=${DateTime.now().millisecondsSinceEpoch}'),
-      );
+      final res = await http
+          .get(Uri.parse('https://operia.pe/api.php?action=get_requirements&t=${DateTime.now().millisecondsSinceEpoch}'))
+          .timeout(const Duration(seconds: 15));
       if (res.statusCode == 200) {
         final decoded = json.decode(res.body);
         if (decoded is Map && decoded['data'] is List) {
@@ -843,9 +1183,7 @@ class _BuscoScreenState extends State<BuscoScreen> {
     return Scaffold(
       appBar: AppBar(
         title: const Text('Módulo BUSCO (50/50)', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 18)),
-        actions: [
-          IconButton(icon: const Icon(Icons.refresh), onPressed: _fetchRequirements),
-        ],
+        actions: [IconButton(icon: const Icon(Icons.refresh), onPressed: _fetchRequirements)],
       ),
       body: RefreshIndicator(
         onRefresh: _fetchRequirements,
@@ -859,21 +1197,13 @@ class _BuscoScreenState extends State<BuscoScreen> {
                       SizedBox(height: 80),
                       Icon(Icons.handshake_outlined, size: 54, color: kOperiaTeal),
                       SizedBox(height: 16),
-                      Text(
-                        'Muro de Co-Brokerage 50/50',
-                        textAlign: TextAlign.center,
-                        style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: kOperiaBlue),
-                      ),
+                      Text('Muro de Co-Brokerage 50/50', textAlign: TextAlign.center, style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: kOperiaBlue)),
                       SizedBox(height: 8),
-                      Text(
-                        'Aún no hay requerimientos corporativos activos. Toca "+ Publicar" para registrar lo que busca tu cliente.',
-                        textAlign: TextAlign.center,
-                        style: TextStyle(color: kOperiaGray, fontSize: 14),
-                      ),
+                      Text('Toca "+ Publicar" para registrar un requerimiento corporativo.', textAlign: TextAlign.center, style: TextStyle(color: kOperiaGray, fontSize: 14)),
                     ],
                   )
                 : ListView.builder(
-                    padding: const EdgeInsets.fromLTRB(16, 14, 16, 90),
+                    padding: const EdgeInsets.fromLTRB(16, 14, 16, 95),
                     itemCount: _requirements.length,
                     itemBuilder: (context, index) {
                       final req = Map<String, dynamic>.from(_requirements[index]);
@@ -897,14 +1227,8 @@ class _BuscoScreenState extends State<BuscoScreen> {
                                 children: [
                                   Container(
                                     padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                                    decoration: BoxDecoration(
-                                      color: kOperiaTealLight,
-                                      borderRadius: BorderRadius.circular(6),
-                                    ),
-                                    child: Text(
-                                      'CO-BROKERAGE 50/50 · ${op.toUpperCase()}',
-                                      style: const TextStyle(color: kOperiaTeal, fontWeight: FontWeight.w800, fontSize: 11),
-                                    ),
+                                    decoration: BoxDecoration(color: kOperiaTealLight, borderRadius: BorderRadius.circular(6)),
+                                    child: Text('CO-BROKERAGE 50/50 · ${op.toUpperCase()}', style: const TextStyle(color: kOperiaTeal, fontWeight: FontWeight.w800, fontSize: 11)),
                                   ),
                                   const Row(
                                     children: [
@@ -916,10 +1240,7 @@ class _BuscoScreenState extends State<BuscoScreen> {
                                 ],
                               ),
                               const SizedBox(height: 10),
-                              Text(
-                                'Busco $type en $district ($area m²)',
-                                style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: kOperiaBlue),
-                              ),
+                              Text('Busco $type en $district ($area m²)', style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: kOperiaBlue)),
                               const SizedBox(height: 6),
                               Text(desc, style: const TextStyle(fontSize: 13, color: Color(0xFF475569))),
                               const SizedBox(height: 12),
@@ -933,10 +1254,7 @@ class _BuscoScreenState extends State<BuscoScreen> {
                                   ),
                                   icon: const Icon(Icons.handshake, size: 18),
                                   label: const Text('TENGO EL INMUEBLE (50/50)', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 12)),
-                                  style: OutlinedButton.styleFrom(
-                                    foregroundColor: kOperiaBlue,
-                                    side: const BorderSide(color: kOperiaBlue),
-                                  ),
+                                  style: OutlinedButton.styleFrom(foregroundColor: kOperiaBlue, side: const BorderSide(color: kOperiaBlue)),
                                 ),
                               ),
                             ],
@@ -951,7 +1269,7 @@ class _BuscoScreenState extends State<BuscoScreen> {
 }
 
 // ============================================================================
-// PESTAÑA 3: OPERIA PROPAI ESTIMATE™ (TASADOR INDUSTRIAL INTERACTIVO)
+// PESTAÑA 3: OPERIA PROPAI ESTIMATE™
 // ============================================================================
 
 class PropAIScreen extends StatefulWidget {
@@ -1014,9 +1332,7 @@ class _PropAIScreenState extends State<PropAIScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('Operia PropAI Estimate™', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 18)),
-      ),
+      appBar: AppBar(title: const Text('Operia PropAI Estimate™', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 18))),
       body: SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(18, 16, 18, 100),
         child: Column(
@@ -1024,19 +1340,13 @@ class _PropAIScreenState extends State<PropAIScreen> {
           children: [
             Container(
               padding: const EdgeInsets.all(18),
-              decoration: BoxDecoration(
-                color: kOperiaBlue,
-                borderRadius: BorderRadius.circular(14),
-              ),
+              decoration: BoxDecoration(color: kOperiaBlue, borderRadius: BorderRadius.circular(14)),
               child: const Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text('INTELIGENCIA DE MERCADO B2B', style: TextStyle(color: kOperiaTeal, fontWeight: FontWeight.w800, fontSize: 11, letterSpacing: 1)),
                   SizedBox(height: 6),
-                  Text(
-                    'Estima la tarifa por m² y rango comercial de cualquier activo industrial o corporativo.',
-                    style: TextStyle(color: Colors.white, fontSize: 14, height: 1.4),
-                  ),
+                  Text('Estima la tarifa por m² y rango comercial de cualquier activo industrial o corporativo.', style: TextStyle(color: Colors.white, fontSize: 14, height: 1.4)),
                 ],
               ),
             ),
@@ -1044,10 +1354,7 @@ class _PropAIScreenState extends State<PropAIScreen> {
 
             Container(
               padding: const EdgeInsets.all(18),
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(14),
-              ),
+              decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(14)),
               child: Column(
                 children: [
                   DropdownButtonFormField<String>(
@@ -1079,11 +1386,7 @@ class _PropAIScreenState extends State<PropAIScreen> {
                     onChanged: (v) => setState(() => _operation = v!),
                   ),
                   const SizedBox(height: 14),
-                  TextField(
-                    controller: _areaCtrl,
-                    keyboardType: TextInputType.number,
-                    decoration: const InputDecoration(labelText: 'Área Total (m²)', border: OutlineInputBorder()),
-                  ),
+                  TextField(controller: _areaCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Área Total (m²)', border: OutlineInputBorder())),
                   const SizedBox(height: 18),
                   SizedBox(
                     width: double.infinity,
@@ -1107,24 +1410,14 @@ class _PropAIScreenState extends State<PropAIScreen> {
               const SizedBox(height: 18),
               Container(
                 padding: const EdgeInsets.all(20),
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(color: kOperiaTeal, width: 1.5),
-                ),
+                decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(14), border: Border.all(color: kOperiaTeal, width: 1.5)),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text('DICTAMEN: $_universe EN ${_district.toUpperCase()}', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: kOperiaTeal)),
                     const SizedBox(height: 10),
-                    Text(
-                      '\$${_result!['lowTotal'].toStringAsFixed(0)} — \$${_result!['highTotal'].toStringAsFixed(0)} USD',
-                      style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w900, color: kOperiaBlue),
-                    ),
-                    Text(
-                      'Tarifa estimada: \$${_result!['lowM2'].toStringAsFixed(2)} a \$${_result!['highM2'].toStringAsFixed(2)} USD / m²',
-                      style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: kOperiaGray),
-                    ),
+                    Text('\$${_result!['lowTotal'].toStringAsFixed(0)} — \$${_result!['highTotal'].toStringAsFixed(0)} USD', style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w900, color: kOperiaBlue)),
+                    Text('Tarifa estimada: \$${_result!['lowM2'].toStringAsFixed(2)} a \$${_result!['highM2'].toStringAsFixed(2)} USD / m²', style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: kOperiaGray)),
                     const Divider(height: 24),
                     Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -1145,7 +1438,7 @@ class _PropAIScreenState extends State<PropAIScreen> {
 }
 
 // ============================================================================
-// MODAL DEL BOTÓN "+ PUBLICAR" (ACTIVO O REQUERIMIENTO 50/50)
+// MODAL "+ PUBLICAR" CON CÁMARA Y GALERÍA NATIVA (ACTIVO O BUSCO 50/50)
 // ============================================================================
 
 class PublishActionSheet extends StatefulWidget {
@@ -1157,6 +1450,9 @@ class PublishActionSheet extends StatefulWidget {
 }
 
 class _PublishActionSheetState extends State<PublishActionSheet> {
+  final ImagePicker _picker = ImagePicker();
+  bool _isRequirement = false;
+
   final _titleCtrl = TextEditingController();
   final _districtCtrl = TextEditingController(text: 'Lurín');
   final _areaCtrl = TextEditingController();
@@ -1164,33 +1460,77 @@ class _PublishActionSheetState extends State<PublishActionSheet> {
   final _heightCtrl = TextEditingController(text: '9');
   final _descCtrl = TextEditingController();
   String _op = 'rent';
+
+  Uint8List? _selectedPhotoBytes;
+  String? _selectedPhotoBase64;
   bool _sending = false;
 
-  Future<void> _submitProperty() async {
-    if (_titleCtrl.text.trim().isEmpty || _areaCtrl.text.trim().isEmpty) {
+  Future<void> _pickPhoto(ImageSource source) async {
+    try {
+      final XFile? picked = await _picker.pickImage(
+        source: source,
+        imageQuality: 65,
+        maxWidth: 1200,
+      );
+      if (picked != null) {
+        final bytes = await picked.readAsBytes();
+        setState(() {
+          _selectedPhotoBytes = bytes;
+          _selectedPhotoBase64 = 'data:image/jpeg;base64,${base64Encode(bytes)}';
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('No se pudo cargar la imagen: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _submit() async {
+    if (_areaCtrl.text.trim().isEmpty || (!_isRequirement && _titleCtrl.text.trim().isEmpty)) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Completa el título y el metraje en m².')),
+        const SnackBar(content: Text('Completa los campos principales antes de publicar.')),
       );
       return;
     }
 
     setState(() => _sending = true);
     try {
-      final res = await http.post(
-        Uri.parse('https://operia.pe/api.php?action=create_property'),
-        headers: {'Content-Type': 'application/json'},
-        body: json.encode({
-          'user_id': widget.user['id'] ?? 1,
-          'title': _titleCtrl.text.trim(),
-          'district': _districtCtrl.text.trim(),
-          'listing_type': _op,
-          'total_area_m2': double.tryParse(_areaCtrl.text.trim()) ?? 0,
-          'price_usd': double.tryParse(_priceCtrl.text.trim()) ?? 0,
-          'clear_height_m': double.tryParse(_heightCtrl.text.trim()) ?? 9,
-          'zoning': 'I-2',
-          'description': _descCtrl.text.trim(),
-        }),
-      );
+      http.Response res;
+      if (_isRequirement) {
+        res = await http.post(
+          Uri.parse('https://operia.pe/api.php?action=save_requirement'),
+          headers: {'Content-Type': 'application/json'},
+          body: json.encode({
+            'user_id': widget.user['id'] ?? 1,
+            'property_type': _titleCtrl.text.trim().isEmpty ? 'Almacén Industrial' : _titleCtrl.text.trim(),
+            'operation': _op == 'rent' ? 'Alquiler' : 'Venta',
+            'district': _districtCtrl.text.trim(),
+            'area_m2': double.tryParse(_areaCtrl.text.trim()) ?? 0,
+            'description': _descCtrl.text.trim(),
+          }),
+        );
+      } else {
+        res = await http.post(
+          Uri.parse('https://operia.pe/api.php?action=create_property'),
+          headers: {'Content-Type': 'application/json'},
+          body: json.encode({
+            'user_id': widget.user['id'] ?? 1,
+            'title': _titleCtrl.text.trim(),
+            'district': _districtCtrl.text.trim(),
+            'listing_type': _op,
+            'total_area_m2': double.tryParse(_areaCtrl.text.trim()) ?? 0,
+            'price_usd': double.tryParse(_priceCtrl.text.trim()) ?? 0,
+            'clear_height_m': double.tryParse(_heightCtrl.text.trim()) ?? 9,
+            'zoning': 'I-2',
+            'description_es': _descCtrl.text.trim(),
+            'description': _descCtrl.text.trim(),
+            'cover_image': _selectedPhotoBase64 ?? '',
+          }),
+        );
+      }
 
       if (mounted) {
         Navigator.pop(context);
@@ -1199,8 +1539,8 @@ class _PublishActionSheetState extends State<PublishActionSheet> {
             backgroundColor: kOperiaTeal,
             content: Text(
               res.statusCode == 200
-                  ? 'Activo enviado a OPERIA. Un agente especializado se pondrá en contacto contigo.'
-                  : 'No se pudo publicar. Intenta desde operia.pe/publish.html',
+                  ? 'Publicado en OPERIA. Un agente especializado se pondrá en contacto contigo.'
+                  : 'Error del servidor (${res.statusCode}).',
             ),
           ),
         );
@@ -1227,11 +1567,70 @@ class _PublishActionSheetState extends State<PublishActionSheet> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            const Text('PUBLICAR ACTIVO B2B', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w900, color: kOperiaBlue)),
-            const SizedBox(height: 4),
-            const Text('Exclusivo industrial, comercial, terrenos y corporativo.', style: TextStyle(fontSize: 12, color: kOperiaGray)),
+            // Selector: Inmueble o BUSCO 50/50
+            Row(
+              children: [
+                Expanded(
+                  child: ChoiceChip(
+                    label: const Center(child: Text('Publicar Inmueble')),
+                    selected: !_isRequirement,
+                    onSelected: (_) => setState(() => _isRequirement = false),
+                    selectedColor: kOperiaBlue,
+                    labelStyle: TextStyle(color: !_isRequirement ? Colors.white : kOperiaBlue, fontWeight: FontWeight.w800),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: ChoiceChip(
+                    label: const Center(child: Text('BUSCO (50/50)')),
+                    selected: _isRequirement,
+                    onSelected: (_) => setState(() => _isRequirement = true),
+                    selectedColor: kOperiaTeal,
+                    labelStyle: TextStyle(color: _isRequirement ? Colors.white : kOperiaBlue, fontWeight: FontWeight.w800),
+                  ),
+                ),
+              ],
+            ),
             const SizedBox(height: 14),
-            TextField(controller: _titleCtrl, decoration: const InputDecoration(labelText: 'Título del inmueble (Ej. Almacén en Lurín)', border: OutlineInputBorder())),
+
+            if (!_isRequirement) ...[
+              // Selector de Cámara o Galería
+              if (_selectedPhotoBytes != null) ...[
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(12),
+                  child: Image.memory(_selectedPhotoBytes!, height: 140, width: double.infinity, fit: BoxFit.cover),
+                ),
+                const SizedBox(height: 8),
+              ],
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: () => _pickPhoto(ImageSource.camera),
+                      icon: const Icon(Icons.camera_alt_outlined, size: 18),
+                      label: const Text('Cámara', style: TextStyle(fontWeight: FontWeight.w700)),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: () => _pickPhoto(ImageSource.gallery),
+                      icon: const Icon(Icons.photo_library_outlined, size: 18),
+                      label: const Text('Galería', style: TextStyle(fontWeight: FontWeight.w700)),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+            ],
+
+            TextField(
+              controller: _titleCtrl,
+              decoration: InputDecoration(
+                labelText: _isRequirement ? 'Tipo de inmueble que buscas' : 'Título del inmueble (Ej. Almacén en Lurín)',
+                border: const OutlineInputBorder(),
+              ),
+            ),
             const SizedBox(height: 10),
             Row(
               children: [
@@ -1254,15 +1653,17 @@ class _PublishActionSheetState extends State<PublishActionSheet> {
             Row(
               children: [
                 Expanded(child: TextField(controller: _areaCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Área (m²)', border: OutlineInputBorder()))),
-                const SizedBox(width: 10),
-                Expanded(child: TextField(controller: _priceCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Precio USD', border: OutlineInputBorder()))),
+                if (!_isRequirement) ...[
+                  const SizedBox(width: 10),
+                  Expanded(child: TextField(controller: _priceCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Precio USD', border: OutlineInputBorder()))),
+                ],
               ],
             ),
             const SizedBox(height: 10),
-            TextField(controller: _descCtrl, maxLines: 2, decoration: const InputDecoration(labelText: 'Descripción técnica', border: OutlineInputBorder())),
+            TextField(controller: _descCtrl, maxLines: 2, decoration: const InputDecoration(labelText: 'Descripción técnica / Detalles', border: OutlineInputBorder())),
             const SizedBox(height: 16),
             ElevatedButton(
-              onPressed: _sending ? null : _submitProperty,
+              onPressed: _sending ? null : _submit,
               style: ElevatedButton.styleFrom(
                 backgroundColor: kOperiaTeal,
                 foregroundColor: Colors.white,
@@ -1270,7 +1671,7 @@ class _PublishActionSheetState extends State<PublishActionSheet> {
               ),
               child: _sending
                   ? const SizedBox(height: 18, width: 18, child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2))
-                  : const Text('PUBLICAR EN OPERIA', style: TextStyle(fontWeight: FontWeight.w800)),
+                  : Text(_isRequirement ? 'PUBLICAR REQUERIMIENTO 50/50' : 'PUBLICAR ACTIVO EN OPERIA', style: const TextStyle(fontWeight: FontWeight.w800)),
             ),
           ],
         ),

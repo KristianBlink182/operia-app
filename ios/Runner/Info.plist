@@ -47,5 +47,9 @@
 	<true/>
 	<key>NSFaceIDUsageDescription</key>
 	<string>OPERIA utiliza Face ID para proteger tu cuenta corporativa e iniciar sesión de forma rápida y segura.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>OPERIA necesita acceso a la cámara para tomar fotografías de almacenes, terrenos o locales al publicar.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>OPERIA necesita acceso a tu galería para seleccionar fotografías de inmuebles industriales o comerciales.</string>
 </dict>
 </plist>
